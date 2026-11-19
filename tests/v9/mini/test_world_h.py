@@ -57,6 +57,8 @@ def test_gate_enters_only_along_its_direction():
 def test_fold_type_gate_relative_to_heading():
     assert W.fold_type(W.GATE0 + 2, 2) == 6 and W.fold_type(W.GATE0 + 2, 0) == 7 and W.fold_type(W.GATE0 + 2, 1) == 7
     assert W.fold_type(W.PAD) == 5 and W.fold_type(W.FLOOR0 + 3) == 4 and W.fold_type(-1) == 0
+    assert W.fold_type(W.WALL) == 1 and W.fold_type(W.OOB) == 1 and W.fold_type(W.ICE) == 2 and W.fold_type(W.PORTAL) == 3
+    assert all(W.fold_type(W.FLOOR0 + c, h) == 4 for c in range(W.N_COLORS) for h in range(4))   # A37 建议 5：逐类点名
     lay = _empty()
     lay.grid[3, 3] = W.GATE0 + 1
     assert W.ray(lay.grid, (2, 3, 1))[0] == 6 and W.ray(lay.grid, (4, 3, 3))[0] == 7
@@ -83,7 +85,8 @@ def test_h2_layouts_have_all_laws_and_no_traps():
         lay = W.make_layout(seed, cfg)
         g = lay.grid
         assert (g == W.PAD).sum() == cfg.pads
-        assert ((g >= W.GATE0) & (g < W.GATE0 + 4)).sum() == cfg.gates
+        assert (g == W.ICE).sum() == 10 * cfg.ice_rooms          # 每条冰带 2×5 格（A37 建议 2：原先不查冰）
+        assert ((g >= W.GATE0) & (g < W.GATE0 + 4)).sum() == cfg.gates   # 这几个种子都放满；放不满的情形见下一条测试
         assert len(lay.portal_to) == cfg.portals
         assert W._strongly_connected(lay)
         rs = cfg.room_size
@@ -94,6 +97,14 @@ def test_h2_layouts_have_all_laws_and_no_traps():
         for _ in range(50):
             p = W.random_pose(lay, rng)
             assert W.is_floor(int(g[p[1], p[0]]))
+
+
+def test_h2_may_place_fewer_gates_when_doorways_run_out():
+    """门洞不够时少放是生成器写明允许的（A37 建议 1）：钉住一张少放的种子，仍须强连通。"""
+    lay = W.make_layout(7_100_127, W.Config(**WORLDS["h2"]))
+    n = int(((lay.grid >= W.GATE0) & (lay.grid < W.GATE0 + 4)).sum())
+    assert 0 < n < lay.cfg.gates
+    assert W._strongly_connected(lay)
 
 
 def test_analytic_step_matches_true_step_in_h1():
