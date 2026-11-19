@@ -158,7 +158,8 @@ def make_model(seed: int):
     return net
 
 
-def train(net, frames, occ, logd, sky, steps: int, batch: int, lr: float, seed: int, log) -> dict:
+def train(net, frames, occ, logd, sky, steps: int, batch: int, lr: float, seed: int, log,
+          eval_at=(), on_eval=None) -> dict:
     import mlx.core as mx
     import mlx.nn as nn
     import mlx.optimizers as optim
@@ -188,6 +189,8 @@ def train(net, frames, occ, logd, sky, steps: int, batch: int, lr: float, seed: 
         losses.append(float(loss))
         if (s + 1) % 500 == 0:
             log(f"      step {s + 1} loss {np.mean(losses[-500:]):.4f} ({time.time() - t0:.0f}s)")
+        if on_eval is not None and (s + 1) in eval_at:
+            on_eval(s + 1, float(np.mean(losses[-200:])))
     return {"train_sec": round(time.time() - t0, 1), "final_loss": float(np.mean(losses[-200:]))}
 
 
@@ -215,7 +218,9 @@ def main() -> int:
     ap.add_argument("--n-train", type=int, default=N_TRAIN)
     ap.add_argument("--n-eval", type=int, default=N_EVAL)
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--eval-at", default="", help="中途评测的步数，逗号分隔（T5b 用）；最后一步总会评")
     args = ap.parse_args()
+    eval_at = {int(s) for s in args.eval_at.split(",") if s}
     fh = open(LOCK, "a+")
     try:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -249,14 +254,29 @@ def main() -> int:
         for arm in arms:
             log(f"[s{seed} {arm}] 训练")
             net = make_model(seed)
-            tr = train(net, tr_frames[arm], tr_occ, tr_logd, tr_sky, args.steps, args.batch, args.lr, seed, log)
-            res = {k: score(predict(net, ev_frames[k]), ev_occ) for k in eval_kinds}
-            base = res["DEFAULT"]["ap"]
-            for k in eval_kinds:
-                res[k]["rho"] = (res[k]["ap"] - p) / (base - p) if base > p else None
-            rows.append({"seed": seed, "arm": arm, "train": tr, "eval": res})
-            log(f"   AP " + " | ".join(f"{k}={res[k]['ap']:.3f}" for k in eval_kinds) + "   ρ " +
-                " | ".join(f"{k}={res[k]['rho']:.2f}" for k in eval_kinds if k != "DEFAULT"))
+
+            def evaluate(step=None, loss=None):
+                res = {k: score(predict(net, ev_frames[k]), ev_occ) for k in eval_kinds}
+                base = res["DEFAULT"]["ap"]
+                for k in eval_kinds:
+                    res[k]["rho"] = (res[k]["ap"] - p) / (base - p) if base > p else None
+                log(f"   {'' if step is None else f'@{step} '}AP " +
+                    " | ".join(f"{k}={res[k]['ap']:.3f}" for k in eval_kinds) + "   ρ " +
+                    " | ".join(f"{k}={res[k]['rho']:.2f}" for k in eval_kinds if k != "DEFAULT"))
+                return res
+
+            by_step = {}
+
+            def on_eval(step, loss):
+                by_step[str(step)] = {"eval": evaluate(step), "loss": loss}
+
+            tr = train(net, tr_frames[arm], tr_occ, tr_logd, tr_sky, args.steps, args.batch, args.lr, seed, log,
+                       eval_at=eval_at - {args.steps}, on_eval=on_eval)
+            res = evaluate()
+            row = {"seed": seed, "arm": arm, "train": tr, "eval": res}
+            if by_step:
+                row["by_step"] = by_step
+            rows.append(row)
             (out / "results.json").write_text(json.dumps(
                 {"p_eval": p, "n_train": int(len(tr_occ)), "n_eval": int(len(ev_occ)), "runs": rows,
                  "hold": {"hue_deg": HOLD_HUE * 360, "band_deg": HOLD_DEG, "min_sat": HOLD_MIN_SAT},
