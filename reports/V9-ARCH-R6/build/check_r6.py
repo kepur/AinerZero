@@ -98,10 +98,13 @@ t6 = [l for l in section(R6, "## 1. 设计决定", 2).split("\n") if l.startswit
 kept = 0
 for row in t5:
     probe = row.replace("| **教师合一**：", "| **教师合一**（r6：从默认选择降为待证候选）：", 1)
+    probe = probe.replace("| **SE(2) 等变优先靠解析规范化获得**：",
+                          "| **SE(2) 等变优先靠解析规范化获得**（r6 v3：对象间相互作用改由物体系结构获得，"
+                          "估计位姿只用于配准和以自我为中心的量，见表尾）：", 1)
     if any(x.startswith(probe + " ") for x in t6):
         kept += 1
 lines.append(f"§1 表：r5 的 {len(t5)} 行里有 {kept} 行的前两格原样保留；r6 共 {len(t6)} 行")
-if kept != len(t5) or len(t6) != len(t5) + 6:
+if kept != len(t5) or len(t6) != len(t5) + 7:
     failures.append("§1 表行数或原文不符")
 
 (EVID / "unchanged-sections.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -189,6 +192,15 @@ CITES: list[tuple[str, Path, list[str]]] = [
         "| 容量受限的情景库、教师写入、Titans 式记忆、多次换代 | 不在本阶段 |"]),
     ("r5 出版副本", ROOT / "docs/architecture/baseline.v1.json", [
         "0f54a96ace5b9c6fad2f3a16f3e6417a2f521fe131a13400263a0f5d9920f2a4"]),
+    ("方向验证 T6（v3）", ROOT / "reports/V9-DIRECTION-CHECK/BOARD.md", [
+        "| A 房间系 | 0.171（0.414 / 0.270 / 0.091） | 0.185（0.462 / 0.273 / 0.095） | 0.306 |",
+        "| B 起点里程计系 | 0.299（0.664 / 0.319 / 0.190） | 0.301（0.671 / 0.322 / 0.191） | 0.336 |",
+        "| C 智能体系（注入误差） | 0.248（0.570 / 0.324 / 0.147） | 0.251（0.578 / 0.325 / 0.149） | 0.291 |",
+        "登记量级下，C/B = 0.834", "C/C0 = 0.99–1.04", "误差量级：** S4 没登记过位姿噪声，这里开跑前定：**登记量级 σ_xy = 0.1（盘半径的 1/3），σ_θ = 3°**"]),
+    ("方向验证 T6b（v3）", ROOT / "reports/V9-DIRECTION-CHECK/BOARD.md", [
+        "| **D 物体系** | **0.197（0.442 / 0.272 / 0.118）** | 0.206 | 0.276 |",
+        "| **Baug 起点系加旋转增强** | **0.251（0.575 / 0.329 / 0.149）** | 0.254 | 0.291 |",
+        "D 在碰墙/柱的盘上，登记量级比零误差多 4%–8%", "D/A = 1.15", "比固定房间系差约 45%"]),
     ("训练暂停解除", ROOT / "CLAUDE.md", [
         "2026-10-15 的训练暂停（R20261015-pause）已解除"]),
 ]
