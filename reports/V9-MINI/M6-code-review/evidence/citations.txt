@@ -1,0 +1,156 @@
+$ git rev-parse HEAD && git rev-parse 0eb00608 && git rev-parse 6400a136
+0be0841bf7cd3b8fd6c9757f2a44611efb65c7b0
+0eb00608da4c5a68e66c06c509c7cdf5a96096ab
+6400a136cd14c276b21324cde64e5dfbf09b0b3c
+
+$ git diff --stat 0eb00608 -- src/ainerzero/v9/mini/world.py src/ainerzero/v9/mini/mapagent.py src/ainerzero/v9/mini/run.py tests/v9/mini/test_world_h.py
+
+$ git diff --stat 0eb00608 -- reports/V9-MINI/PLAN.md
+ reports/V9-MINI/PLAN.md | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+$ .venv/bin/python -c "import importlib.metadata as m; print(\"mlx\", m.version(\"mlx\"))"
+mlx 0.32.2
+
+$ grep -n "for _ in range(layout.cfg.size)" src/ainerzero/v9/mini/world.py
+351:    for _ in range(layout.cfg.size):
+
+$ grep -n "RAY_CLASSES = " src/ainerzero/v9/mini/world.py
+529:RAY_CLASSES = 8
+
+$ grep -n "def fold_type" -A 14 src/ainerzero/v9/mini/world.py
+532:def fold_type(v: int, heading: int = 0) -> int:
+533-    if v < 0:
+534-        return 0
+535-    if v == WALL or v == OOB:
+536-        return 1
+537-    if v == ICE:
+538-        return 2
+539-    if v == PORTAL:
+540-        return 3
+541-    if v == PAD:
+542-        return 5
+543-    if GATE0 <= v < GATE0 + 4:
+544-        return 6 if v - GATE0 == heading else 7
+545-    return 4
+546-
+
+$ grep -n "def can_enter" -A 6 src/ainerzero/v9/mini/world.py
+74:    def can_enter(self, x: int, y: int, h: int) -> bool:
+75-        """朝 h 方向走进 (x, y)：不越界、不是墙；单向门只能顺着门的方向进。"""
+76-        if not self.passable(x, y):
+77-            return False
+78-        v = self.grid[y, x]
+79-        return not (GATE0 <= v < GATE0 + 4 and v - GATE0 != h)
+80-
+
+$ grep -n "x + 2 \* dx" src/ainerzero/v9/mini/world.py
+359:        if v == PAD and layout.passable(x + 2 * dx, y + 2 * dy) and is_floor(layout.grid[y + 2 * dy, x + 2 * dx]):
+360:            x, y = x + 2 * dx, y + 2 * dy
+
+$ grep -n "朝东或朝南" src/ainerzero/v9/mini/world.py
+323:            state[(x, y)] = 1 if d in (1, 2) else -1     # 朝东或朝南进门：只能从 a（西/北）到 b
+
+$ grep -n "doors.append" src/ainerzero/v9/mini/world.py
+309:                doors.append((x, y, (1, 3), ry * n + rx - 1, ry * n + rx))
+312:                doors.append((x, y, (0, 2), (ry - 1) * n + rx, ry * n + rx))
+
+$ grep -n "def _rooms_strongly_connected" -A 4 src/ainerzero/v9/mini/world.py
+270:def _rooms_strongly_connected(n: int, edges: list) -> bool:
+271-    """房间图：edges 是 (a, b, 方向)，方向 0 表示双向，1 只能 a→b，-1 只能 b→a。"""
+272-    fwd = {r: [] for r in range(n * n)}
+273-    bwd = {r: [] for r in range(n * n)}
+274-    for a, b, d in edges:
+
+$ grep -n "不挨着传送门" -A 6 src/ainerzero/v9/mini/world.py
+262:    """跳板放在房间内部的普通地板上，不挨着传送门的出口（出口落在跳板上会接着跳，规律叠在一起不好学）。"""
+263-    exits = set(layout.portal_to.values())
+264-    free = [c for c in layout.free_cells() if is_floor(layout.grid[c[1], c[0]]) and _room_interior(layout, c)
+265-            and c not in exits]
+266-    for c in rng.sample(free, k=layout.cfg.pads):
+267-        layout.grid[c[1], c[0]] = PAD
+268-
+
+$ grep -n "def _place_portals" -A 14 src/ainerzero/v9/mini/world.py
+239:def _place_portals(layout: Layout, rng: random.Random) -> None:
+240-    """入口和出口放在房间内部的地板格上，两者至少隔 8 格（曼哈顿），做成捷径。"""
+241-    rs = layout.cfg.room_size
+242-    free = [c for c in layout.free_cells() if layout.grid[c[1], c[0]] >= FLOOR0
+243-            and c[0] % (rs + 1) != 0 and c[1] % (rs + 1) != 0]
+244-    used: set = set()
+245-    for _ in range(layout.cfg.portals):
+246-        for _try in range(200):
+247-            src, dst = rng.sample(free, k=2)
+248-            if src in used or dst in used or abs(src[0] - dst[0]) + abs(src[1] - dst[1]) < 8:
+249-                continue
+250-            break
+251-        used.update((src, dst))
+252-        layout.grid[src[1], src[0]] = PORTAL
+253-        layout.portal_to[src] = dst
+
+$ grep -n "attn_window" src/ainerzero/v9/mini/run.py
+44:                   diag_layouts=6, belief_steps=1500, attn_window=1000),
+46:                    diag_layouts=12, belief_steps=3000, attn_window=1000),
+171:        if "attn_window" in preset:
+172:            acfg.window = preset["attn_window"]
+
+$ grep -n "留出图种子" -B 6 -A 1 src/ainerzero/v9/mini/run.py
+70-    ap.add_argument("--arms", help="只跑这些臂，逗号分隔（默认全部）")
+71-    ap.add_argument("--out", type=Path, required=True)
+72-    ap.add_argument("--seed", type=int, default=0)
+73-    ap.add_argument("--steps", type=int)
+74-    ap.add_argument("--eval-layouts", type=int, help="留出图张数（覆盖预设）")
+75-    ap.add_argument("--eval-seed0", type=int,
+76:                    help="留出图种子起点（默认 data.EVAL_SEED0，探索段三个种子共用）；确认段每个种子传不同的值，留出图互不重叠")
+77-    ap.add_argument("--world", choices=tuple(WORLDS), default="m1",
+--
+85-        preset["eval_layouts"] = args.eval_layouts
+86-    eval_seed0 = D.EVAL_SEED0 if args.eval_seed0 is None else args.eval_seed0
+87-    train_lo = D.TRAIN_SEED0 + 1000 * args.seed
+88-    train_hi = train_lo + preset["layouts"]
+89-    eval_hi = eval_seed0 + max(preset["eval_layouts"], preset["diag_layouts"] * 4)
+90-    if eval_seed0 < train_hi and train_lo < eval_hi:
+91:        raise SystemExit(f"留出图种子 [{eval_seed0}, {eval_hi}) 与训练图种子 [{train_lo}, {train_hi}) 重叠")
+92-
+
+$ grep -n "choices=tuple" src/ainerzero/v9/mini/run.py
+69:    ap.add_argument("--preset", choices=tuple(PRESETS))
+77:    ap.add_argument("--world", choices=tuple(WORLDS), default="m1",
+
+$ grep -n "_FOLD" src/ainerzero/v9/mini/mapagent.py
+34:_FOLD = np.array([[W.fold_type(v, h) for v in range(W.N_TYPES)] for h in range(4)], dtype=np.int64)   # (朝向, 类型)
+88:            folded = np.where(self.map < 0, 0, _FOLD[h][np.clip(self.map, 0, None)])   # 单向门按朝向折叠
+
+$ grep -n "cfg.gates\|cfg.pads\|cfg.portals\|ICE" tests/v9/mini/test_world_h.py
+41:    lay.grid[3, 4] = W.ICE                                        # 落点不是普通地板：也不跳
+53:    lay.grid[3, 4:6] = W.ICE                                      # 冰面上朝西滑，前面是逆向的门：停在冰的尽头
+85:        assert (g == W.PAD).sum() == cfg.pads
+86:        assert ((g >= W.GATE0) & (g < W.GATE0 + 4)).sum() == cfg.gates
+87:        assert len(lay.portal_to) == cfg.portals
+
+$ grep -n "约 0.07" reports/V9-MINI/PLAN.md
+635:  - 修后扫了 1500 张 h2 图（训练种子 0–4、探索留出、拟用的确认留出 8_200_000 起），全部生成成功，每张约 0.07 秒；10 张因为门洞不够，单向门少于 6 个。
+
+$ grep -c "^SC_FAIL\|^GRID_DIFF\|^WALK_DIFF\|^CACHE_DIFF\|^SC_DISAGREE" reports/V9-MINI/M6-code-review/review_m6.out.txt
+0
+
+$ grep -n "range(7_" reports/V9-MINI/M6-code-review/review_m6.py
+79:    train = list(range(7_100_000, 7_100_050))
+286:    seeds = list(range(7_100_000, 7_100_200))
+453:    rng_seeds = list(range(7_950_200, 7_950_250))
+477:    for seed in range(7_100_000, 7_100_050):
+487:    for seed in range(7_950_000, 7_950_006):
+
+$ grep -n "8_100_000\|7_100_050\|walk(fresh" reports/V9-MINI/M6-code-review/review_m6.py
+79:    train = list(range(7_100_000, 7_100_050))
+80:    hold = list(range(8_100_000, 8_100_050))
+125:            wb, _ = W.walk(fresh, pa, 50, random.Random(seed + 17))
+477:    for seed in range(7_100_000, 7_100_050):
+
+$ grep -n "range(4)" reports/V9-MINI/M6-code-review/review_m6.py
+242:        for h in range(4):
+457:        for _k in range(4):
+508:                for h in range(4):
+520:        unk_bad = sum(1 for y in range(lay.cfg.size) for x in range(lay.cfg.size) for h in range(4)
+533:    bad = sum(1 for y in range(lay.cfg.size) for x in range(lay.cfg.size) for h in range(4)
+

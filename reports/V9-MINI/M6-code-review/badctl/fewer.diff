@@ -1,0 +1,11 @@
+--- /Users/mac/AinerWorkFlow/AinerZero/src/ainerzero/v9/mini/world.py	2026-11-19 12:36:37
++++ /tmp/m6-code-review-badctl/fewer/src/ainerzero/v9/mini/world.py	2026-11-19 13:05:31
+@@ -263,7 +263,7 @@
+     exits = set(layout.portal_to.values())
+     free = [c for c in layout.free_cells() if is_floor(layout.grid[c[1], c[0]]) and _room_interior(layout, c)
+             and c not in exits]
+-    for c in rng.sample(free, k=layout.cfg.pads):
++    for c in rng.sample(free, k=0):  # 坏对照：h2 不放跳板
+         layout.grid[c[1], c[0]] = PAD
+ 
+ 

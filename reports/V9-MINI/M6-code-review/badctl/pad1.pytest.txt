@@ -1,0 +1,20 @@
+$ PYTHONPATH=/tmp/m6-code-review-badctl/pad1/src /Users/mac/AinerWorkFlow/AinerZero/.venv/bin/python -c 'import ainerzero.v9.mini.world as W; print(W.__file__)'
+/tmp/m6-code-review-badctl/pad1/src/ainerzero/v9/mini/world.py
+
+$ PYTHONPATH=/tmp/m6-code-review-badctl/pad1/src /Users/mac/AinerWorkFlow/AinerZero/.venv/bin/python -m pytest /tmp/m6-code-review-badctl/pad1/tests/v9/mini/test_world_h.py::test_pad_jumps_two_more_cells_and_over_walls -q --tb=short
+exit 1
+F                                                                        [100%]
+=================================== FAILURES ===================================
+_________________ test_pad_jumps_two_more_cells_and_over_walls _________________
+/tmp/m6-code-review-badctl/pad1/tests/v9/mini/test_world_h.py:35: in test_pad_jumps_two_more_cells_and_over_walls
+    assert W.step(lay, (1, 3, 1), W.FORWARD) == (4, 3, 1)          # 踩上 (2,3) 再跳到 (4,3)：位移 3
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   assert (3, 3, 1) == (4, 3, 1)
+E     
+E     At index 0 diff: 3 != 4
+E     Use -v to get more diff
+=========================== short test summary info ============================
+FAILED ../../../../tmp/m6-code-review-badctl/pad1/tests/v9/mini/test_world_h.py::test_pad_jumps_two_more_cells_and_over_walls
+1 failed in 0.39s
+
+

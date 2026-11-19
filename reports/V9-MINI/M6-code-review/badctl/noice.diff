@@ -1,0 +1,10 @@
+--- /Users/mac/AinerWorkFlow/AinerZero/src/ainerzero/v9/mini/world.py	2026-11-19 12:36:37
++++ /tmp/m6-code-review-badctl/noice/src/ainerzero/v9/mini/world.py	2026-11-19 13:05:32
+@@ -227,6 +227,7 @@
+     rs = cfg.room_size
+     rooms = [(rx, ry) for ry in range(cfg.rooms) for rx in range(cfg.rooms)]
+     # 每间选中的房间里放一条 2 格宽、贯穿房间的冰带。踩上去会滑过整条冰带；整间铺冰会把智能体困死，不用。
++    return  # 坏对照：h2 不放冰带
+     for rx, ry in rng.sample(rooms, k=cfg.ice_rooms):
+         x0, y0 = rx * (rs + 1) + 1, ry * (rs + 1) + 1
+         off = rng.randrange(1, rs - 2)

@@ -1,0 +1,20 @@
+$ PYTHONPATH=/tmp/m6-code-review-badctl/fewer/src /Users/mac/AinerWorkFlow/AinerZero/.venv/bin/python -c 'import ainerzero.v9.mini.world as W; print(W.__file__)'
+/tmp/m6-code-review-badctl/fewer/src/ainerzero/v9/mini/world.py
+
+$ PYTHONPATH=/tmp/m6-code-review-badctl/fewer/src /Users/mac/AinerWorkFlow/AinerZero/.venv/bin/python -m pytest /tmp/m6-code-review-badctl/fewer/tests/v9/mini/test_world_h.py::test_h2_layouts_have_all_laws_and_no_traps -q --tb=short
+exit 1
+F                                                                        [100%]
+=================================== FAILURES ===================================
+__________________ test_h2_layouts_have_all_laws_and_no_traps __________________
+/tmp/m6-code-review-badctl/fewer/tests/v9/mini/test_world_h.py:85: in test_h2_layouts_have_all_laws_and_no_traps
+    assert (g == W.PAD).sum() == cfg.pads
+E   assert np.int64(0) == 6
+E    +  where np.int64(0) = <built-in method sum of numpy.ndarray object at 0x103da5950>()
+E    +    where <built-in method sum of numpy.ndarray object at 0x103da5950> = array([[ 0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,\n         0,  0,  0,  0,  0,  0,  0,  0,  0,  0... 0,  0,  0,  0,  0,  0,  0,  0,\n         0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0]],\n      dtype=int8) == 13.sum
+E    +      where 13 = W.PAD
+E    +  and   6 = Config(rooms=5, room_size=5, view_radius=2, extra_door_prob=0.35, ice_rooms=4, portals=4, pads=6, gates=6).pads
+=========================== short test summary info ============================
+FAILED ../../../../tmp/m6-code-review-badctl/fewer/tests/v9/mini/test_world_h.py::test_h2_layouts_have_all_laws_and_no_traps
+1 failed in 0.47s
+
+

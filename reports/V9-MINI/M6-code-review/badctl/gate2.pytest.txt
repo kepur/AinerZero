@@ -1,0 +1,20 @@
+$ PYTHONPATH=/tmp/m6-code-review-badctl/gate2/src /Users/mac/AinerWorkFlow/AinerZero/.venv/bin/python -c 'import ainerzero.v9.mini.world as W; print(W.__file__)'
+/tmp/m6-code-review-badctl/gate2/src/ainerzero/v9/mini/world.py
+
+$ PYTHONPATH=/tmp/m6-code-review-badctl/gate2/src /Users/mac/AinerWorkFlow/AinerZero/.venv/bin/python -m pytest /tmp/m6-code-review-badctl/gate2/tests/v9/mini/test_world_h.py::test_gate_enters_only_along_its_direction -q --tb=short
+exit 1
+F                                                                        [100%]
+=================================== FAILURES ===================================
+__________________ test_gate_enters_only_along_its_direction ___________________
+/tmp/m6-code-review-badctl/gate2/tests/v9/mini/test_world_h.py:50: in test_gate_enters_only_along_its_direction
+    assert W.step(lay, (4, 3, 3), W.FORWARD) == (4, 3, 3)         # 朝西：挡住
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   assert (3, 3, 3) == (4, 3, 3)
+E     
+E     At index 0 diff: 3 != 4
+E     Use -v to get more diff
+=========================== short test summary info ============================
+FAILED ../../../../tmp/m6-code-review-badctl/gate2/tests/v9/mini/test_world_h.py::test_gate_enters_only_along_its_direction
+1 failed in 0.40s
+
+
