@@ -6,6 +6,7 @@
    转移同样用 _next。缓存键 = 块内地图 + 块内预测转移表 + 转移记忆的版本。
 2. 路线迟滞：只有剩下的路线在新图里断了（某条边不存在或变成不可达）、目标变了、或下层走不动时才重建；
    块里有变化但路线还通，就不换。
+同朝向、落到同一个块、源格相邻的越界转移合并成一段，每段取中间一个作代表节点（冒烟后为降低建图开销加的）。
 其余（下层有预算 A*、计数、任务、世界）同 t2b。判据见 reports/V9-DIRECTION-CHECK/BOARD.md 的 T2c 细化。
 
 用法（仓库根目录）：
@@ -60,13 +61,27 @@ class DynHPAAgent(t2b.HPAAgent):
         hit = self.out_cache.get((id(fr), blk))
         if hit is not None and hit[0] == key:
             return hit[1]
-        out = []
+        raw = []
         for c in self._cells(fr, blk):
             for h in range(4):
                 q = self._next(fr, (c[0], c[1], h), W.FORWARD, planning=True, use_memory=self.memory)
                 self.hi_exp += 1
                 if (q[0] // CL, q[1] // CL) != blk and (q[0], q[1]) != c:
-                    out.append((c, (q[0], q[1])))
+                    raw.append((c, (q[0], q[1]), h))
+        # 合并：同朝向、落到同一个块、源格相邻的越界转移归成一段，每段取中间一个作代表
+        groups = collections.defaultdict(list)
+        for c, d, h in raw:
+            groups[(h, (d[0] // CL, d[1] // CL))].append((c, d))
+        out = []
+        for _, items in groups.items():
+            items.sort()
+            run = [items[0]]
+            for it in items[1:]:
+                if abs(it[0][0] - run[-1][0][0]) + abs(it[0][1] - run[-1][0][1]) == 1:
+                    run.append(it)
+                else:
+                    out.append(run[len(run) // 2]); run = [it]
+            out.append(run[len(run) // 2])
         self.out_cache[(id(fr), blk)] = (key, out)
         return out
 
