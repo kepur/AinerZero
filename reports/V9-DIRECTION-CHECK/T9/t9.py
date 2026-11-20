@@ -113,8 +113,8 @@ def frames(arm, p, v):
     e1 = unit(v)
     d = p[:, None, :, :] - p[:, :, None, :]                       # d[b,i,j] = p_j - p_i
     dist = mx.sqrt((d ** 2).sum(-1) + 1e-12) + mx.eye(n)[None] * 1e6
-    j = mx.argmin(dist, axis=-1)                                  # 最近邻
-    u = mx.take_along_axis(d, j[..., None, None].astype(mx.int32) * mx.ones((1, 1, 1, 3), mx.int32), axis=2)[:, :, 0]
+    nearest = mx.stop_gradient((dist <= dist.min(-1, keepdims=True)).astype(mx.float32))   # 最近邻的 one-hot
+    u = (nearest[..., None] * d).sum(2)
     u = u - (u * e1).sum(-1, keepdims=True) * e1
     e2 = unit(u)
     e3 = mx.stack([e1[..., 1] * e2[..., 2] - e1[..., 2] * e2[..., 1],
