@@ -49,20 +49,22 @@ class HPAAgent(t2.PlannerAgent):
     def _passable(self, fr):
         return fr.map != W.WALL                                    # 未知也算可走（与解析先验一致）
 
-    def _entrances(self, pas):
-        """块交界处每段连续可走格取中点。返回 {块: set(入口格)} 与跨块边 [(格a, 格b)]。"""
+    def _entrances(self, pas, lo, hi):
+        """块交界处每段连续可走格取中点，只在 [lo, hi) 的格子范围内（已知区域外扩一块）。
+        返回 {块: set(入口格)} 与跨块边 [(格a, 格b)]。"""
         n = pas.shape[0]
         ent = collections.defaultdict(set)
         edges = []
         for axis in (0, 1):
-            for b in range(CL, n, CL):                              # 交界线：b-1 | b
+            for b in range(CL * (lo[axis] // CL + 1), min(hi[axis], n), CL):     # 交界线：b-1 | b
                 seg = []
-                for i in range(n + 1):
+                o = 1 - axis
+                for i in range(lo[o], hi[o] + 1):
                     if axis == 0:   # 竖直交界：x = b-1 与 x = b
-                        ok = i < n and pas[i, b - 1] and pas[i, b]
+                        ok = i < hi[o] and pas[i, b - 1] and pas[i, b]
                         ca, cb = (b - 1, i), (b, i)
                     else:           # 水平交界：y = b-1 与 y = b
-                        ok = i < n and pas[b - 1, i] and pas[b, i]
+                        ok = i < hi[o] and pas[b - 1, i] and pas[b, i]
                         ca, cb = (i, b - 1), (i, b)
                     if ok:
                         seg.append((ca, cb))
@@ -91,7 +93,8 @@ class HPAAgent(t2.PlannerAgent):
                 self.hi_exp += 1
                 for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                     d = (c[0] + dx, c[1] + dy)
-                    if x0 <= d[0] < x0 + CL and y0 <= d[1] < y0 + CL and pas[d[1], d[0]] and d not in dist:
+                    if (x0 <= d[0] < min(x0 + CL, pas.shape[1]) and y0 <= d[1] < min(y0 + CL, pas.shape[0])
+                            and pas[d[1], d[0]] and d not in dist):
                         dist[d] = dist[c] + 1
                         q.append(d)
             out[s] = {t: dist[t] for t in nodes if t in dist and t != s}
@@ -101,8 +104,13 @@ class HPAAgent(t2.PlannerAgent):
     def _route(self, fr, goal):
         self._fid = id(fr)
         pas = self._passable(fr)
-        ent, edges = self._entrances(pas)
         start = (fr.pose[0], fr.pose[1])
+        ys, xs = np.nonzero(fr.map != -1)
+        xs = np.concatenate([xs, [start[0], goal[0]]]); ys = np.concatenate([ys, [start[1], goal[1]]])
+        n = pas.shape[0]
+        lo = (max(0, (xs.min() // CL - 1) * CL), max(0, (ys.min() // CL - 1) * CL))
+        hi = (min(n, (xs.max() // CL + 2) * CL), min(n, (ys.max() // CL + 2) * CL))
+        ent, edges = self._entrances(pas, lo, hi)
         sb, gb = (start[0] // CL, start[1] // CL), (goal[0] // CL, goal[1] // CL)
         ent[sb].add(start)
         ent[gb].add(goal)
@@ -194,6 +202,35 @@ class HPAAgent(t2.PlannerAgent):
         return a
 
 
+def make_tasks_big(cfg, n_layouts, prefix_len, n_long, eval_seed0, d_min=60):
+    """同 evaluate.make_tasks，但只取远目标（距离 ≥ d_min），给大图用。"""
+    import random
+    tasks = []
+    for i in range(n_layouts):
+        layout = W.make_layout(eval_seed0 + i, cfg)
+        rng = random.Random(eval_seed0 + 101 * i)
+        uniq = E._unique_views(layout)
+        poses, acts = W.walk(layout, W.random_pose(layout, rng), prefix_len, rng)
+        start = poses[-1]
+        dstart = W.pose_bfs(layout, start)
+        cell_d = {}
+        for (x, y, _), d in dstart.items():
+            cell_d[(x, y)] = min(d, cell_d.get((x, y), 10 ** 6))
+        cands = []
+        for p in set(poses[:-1]):
+            if uniq[(W.ego_view(layout, p).tobytes(), p[2])] != 1:
+                continue
+            d = cell_d.get((p[0], p[1]))
+            if d is not None and d >= d_min:
+                cands.append((p, d))
+        cands = sorted(cands)
+        rng.shuffle(cands)
+        for g, d in cands[:n_long]:
+            tasks.append({"layout_seed": eval_seed0 + i, "kind": "long", "start": start, "goal": g, "d_star": d,
+                          "d_analytic": d, "law_relevant": False, "prefix_poses": poses, "prefix_acts": acts})
+    return tasks
+
+
 def run(cfg, tasks, fm, planner, budget, seed):
     per = {"short": [], "long": []}
     exps = {"short": [], "long": []}
@@ -240,8 +277,6 @@ def main() -> int:
     for world in args.worlds.split(","):
         cfg = W.Config(**(BIG if world == "big" else WORLDS[world]))
         preset = dict(PRESETS["quick"])
-        if world == "big":
-            preset.update(prefix=2400, n_short=1, n_long=4)
         n_eval = args.big_layouts if world == "big" else args.eval_layouts
         for seed in (int(s) for s in args.seeds.split(",")):
             t0 = time.time()
@@ -250,8 +285,11 @@ def main() -> int:
             seed0 = D.TRAIN_SEED0 + 1000 * seed
             rx, ry = R.collect(tcfg, preset["layouts"], preset["tpl"], preset["horizon"], seed0, seed=seed)
             fm = R.fit("gated", rx, ry, seed=seed)
-            tasks = E.make_tasks(cfg, n_eval, preset["prefix"], preset["n_short"], preset["n_long"],
-                                 eval_seed0=D.EVAL_SEED0 + (500 if world == "big" else 0))
+            if world == "big":
+                tasks = make_tasks_big(cfg, n_eval, 20000, 4, D.EVAL_SEED0 + 500)
+            else:
+                tasks = E.make_tasks(cfg, n_eval, preset["prefix"], preset["n_short"], preset["n_long"],
+                                     eval_seed0=D.EVAL_SEED0)
             row = {"world": world, "seed": seed, "n_tasks": len(tasks), "by_budget": {}}
             for b in budgets:
                 key = "inf" if math.isinf(b) else str(int(b))
