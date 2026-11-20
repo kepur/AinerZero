@@ -111,8 +111,15 @@ def label_error(eps, model, rng, smooth):
         P, owner = raw_tracks(ep, model, rng)
         if smooth:
             _, V = fit_states(P)
-        else:
-            Pi, _ = t11b.tracks_from_episode(ep, rng)
+        else:                                   # 原法：同一次跟踪的结果做线性插值 + 中心差分（不重新跟踪，免得轨迹编号对不上）
+            Pi = P.copy()
+            for j in range(Pi.shape[1]):
+                obs = np.flatnonzero(~np.isnan(Pi[:, j, 0]))
+                for a, b in zip(obs[:-1], obs[1:]):
+                    if 1 < b - a <= t11b.MAX_GAP + 1:
+                        for t in range(a + 1, b):
+                            w = (t - a) / (b - a)
+                            Pi[t, j] = (1 - w) * Pi[a, j] + w * Pi[b, j]
             V = t11b.velocities(Pi)
         maj = {}
         for t in range(len(owner)):
