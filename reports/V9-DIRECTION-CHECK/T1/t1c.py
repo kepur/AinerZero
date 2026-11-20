@@ -243,10 +243,11 @@ def main() -> int:
             r["sec"] = round(time.time() - ts, 1)
             rows.append(r)
             msg = f"[{name} s{seed}] {r['sec']}s"
+            f3 = lambda x: "—" if x is None else f"{x:.3f}"
             for n in ("td", "own_qrl"):
-                msg += (f"\n   {n:8s} rho cross={r['rho'][n]['cross_traj']:.3f} same={r['rho'][n]['same_traj']:.3f} | "
-                        f"short={r['success'][n]['short']:.3f} long={r['success'][n]['long']:.3f}")
-            msg += f"\n   true     short={r['success']['true']['short']:.3f} long={r['success']['true']['long']:.3f}"
+                msg += (f"\n   {n:8s} rho cross={f3(r['rho'][n]['cross_traj'])} same={f3(r['rho'][n]['same_traj'])} | "
+                        f"short={f3(r['success'][n]['short'])} long={f3(r['success'][n]['long'])}")
+            msg += f"\n   true     short={f3(r['success']['true']['short'])} long={f3(r['success']['true']['long'])}"
             log(msg)
             (out / "results.json").write_text(json.dumps({"runs": rows, "args": vars(args) | {"out": str(args.out)}},
                                                          ensure_ascii=False, indent=1))
