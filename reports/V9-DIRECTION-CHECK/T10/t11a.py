@@ -6,6 +6,7 @@
          盘的检测用估计位姿换到地图坐标系
   odom   只用里程计，不修正（柱子同样按估计位姿入图）
 运动噪声：实际位移 = 指令位移 + N(0, 0.02²)（每分量）；撞柱或出界时原地不动。朝向已知（指南针），起点位姿已知（地图原点）。
+学到的模型柱子槽位固定为 3，跟踪与预测用 pad_pillars 补齐（开跑后修的崩溃）；规划只用看到的柱子。
 观察：柱子与盘都给相对位置（世界轴向，噪声 0.05，漏检 5%，视野与遮挡同 T10）；场地大小已知。
 判据见 reports/V9-DIRECTION-CHECK/BOARD.md 的 T11a 细化。
 
@@ -58,6 +59,19 @@ def plan(a, goal, field, pillars, pred):
     return best if best is not None else fallback
 
 
+def pad_pillars(pillars):
+    """学到的模型的柱子槽位固定为 3。先合并相距 0.5 以内的重复条目（同一根柱子关联失败会重复入图），
+    超过 3 根保留最早入图的 3 根；不足 3 根循环填满；一根都没看到时放一根远在场外的假柱子。规划不用这个。"""
+    known = []
+    for c in pillars:
+        if all(np.hypot(c[0] - k[0], c[1] - k[1]) > 0.5 for k in known):
+            known.append(c)
+    if not known:
+        return ((60.0, 60.0, 0.4),) * W.N_PILLARS
+    known = known[:W.N_PILLARS]
+    return tuple(known[i % len(known)] for i in range(W.N_PILLARS))
+
+
 def visible_pillars(agent, heading, pillars):
     """柱心在视野内且没被别的柱子挡住的柱子下标。"""
     out = []
@@ -96,7 +110,7 @@ def run_episode(arm, ep, start, goal, model, rng):
             else:
                 est_map.append([guess[0], guess[1], r, P + OBS_SIGMA ** 2])
         pillars = tuple((m[0], m[1], m[2]) for m in est_map)
-        tracker.pillars = pillars
+        tracker.pillars = pad_pillars(pillars)
         # ---- 盘：检测换到地图坐标系，跟踪
         z = []
         for q in truth:
