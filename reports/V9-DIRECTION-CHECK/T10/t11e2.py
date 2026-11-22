@@ -67,7 +67,10 @@ A3C_NS = "dirchk-a3c-eval"
 # 放大计划 A3-c：视觉柱子的建图（_vpm）。新柱子先待定，看到 CONFIRM_P 次才转正，待定的不参与位姿修正和规划，
 # 连续 DROP_P 步没再看到就删；新柱子只从 NEW_RANGE 内的检测建，NEW_RANGE–POSE_RANGE 的检测只用来修正和细化；
 # 关联上之后按方差加权细化柱子位置。
-CONFIRM_P, DROP_P, NEW_RANGE, POSE_RANGE = 3, 10, 4.5, 5.5    # 放大计划阶段 B：dev 在冻结前测耗时与波动；final 只在冻结核对通过后生成
+CONFIRM_P, DROP_P, NEW_RANGE, POSE_RANGE = 3, 10, 4.5, 5.5
+# 放大计划 A3-d（_vpn）：同 _vpm，但新柱子可从 POSE_RANGE 内的检测建；待定柱子只在「该看到没看到」时记一次漏看
+# （柱心在 90° 视野内、POSE_RANGE 以内、这一步没关联上），漏看 MISS_P 次才删，转出视野的不删。
+MISS_P = 3    # 放大计划阶段 B：dev 在冻结前测耗时与波动；final 只在冻结核对通过后生成
 
 
 class GDetector:
@@ -418,7 +421,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     sig_c, sig_s = sig_table
     tp = arm.endswith("_tp")                              # 放大计划 A2：每步把估计位姿换成真值位姿（诊断）
     vp = "_vp" in arm                                     # 放大计划 A3：柱子观测换成视觉检测
-    vpm = "_vpm" in arm                                   # 放大计划 A3-c：视觉柱子加待定、细化、限距
+    vpn = "_vpn" in arm                                   # 放大计划 A3-d
+    vpm = "_vpm" in arm or vpn                            # 放大计划 A3-c：视觉柱子加待定、细化、限距
     if vp:
         spc, sps = g["sig_p"]
     pmode = PMODE.get(arm[:-3] if tp else arm)
@@ -485,8 +489,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                         m[6] = t
                         if not m[5] and m[4] >= CONFIRM_P:
                             m[5] = 1
-                    elif rng_ <= NEW_RANGE:
-                        est_map.append([guess[0], guess[1], max(rad, 0.1), P + sp2, 1, 0, t])
+                    elif rng_ <= (POSE_RANGE if vpn else NEW_RANGE):
+                        est_map.append([guess[0], guess[1], max(rad, 0.1), P + sp2, 1, 0, t, 0])
                     continue
                 j = min(range(len(est_map)), key=lambda i: np.hypot(*(np.array(est_map[i][:2]) - guess)), default=None)
                 if j is not None and np.hypot(*(np.array(est_map[j][:2]) - guess)) < t11a.ASSOC:
@@ -498,7 +502,16 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                     est_map[j][2] += (max(rad, 0.1) - est_map[j][2]) / est_map[j][4]
                 else:
                     est_map.append([guess[0], guess[1], max(rad, 0.1), P + sp2, 1])
-            if vpm:                                          # 待定太久没再看到就删
+            if vpn:                                          # A3-d：该看到没看到才算漏看
+                for m in est_map:
+                    if m[5] or m[6] == t:
+                        continue
+                    d_ = np.array(m[:2]) - a_est
+                    ang_ = abs(E.wrap(math.atan2(d_[1], d_[0]) - heading))
+                    if ang_ <= math.pi / 4 and np.hypot(*d_) <= POSE_RANGE:
+                        m[7] += 1
+                est_map[:] = [m for m in est_map if m[5] or m[7] < MISS_P]
+            elif vpm:                                        # 待定太久没再看到就删
                 est_map[:] = [m for m in est_map if m[5] or t - m[6] <= DROP_P]
         for k in (() if vp else t11a.visible_pillars(a_true, heading, true_pil)):
             if rng.random() < W.P_MISS:
@@ -923,7 +936,7 @@ def main() -> int:
         log(f"[T11f 读法] G_p = {lb['G_p']:+.3f}（配对 {w} 比 {l}），G_p50 = {lb['G_p50']:+.3f}，G_d = {lb['G_d']:+.3f}；3 米内速度误差 "
             + "，".join(f"{a} {v:.3f}" for a, v in lb["vel_err"].items()) + f" → {lb['reading']}")
         summary["loc_bound"] = lb
-    for vm, tag in (("full_gc_vp", "A3 回路"), ("full_gc_vpm", "A3-c 回路")):
+    for vm, tag in (("full_gc_vp", "A3 回路"), ("full_gc_vpm", "A3-c 回路"), ("full_gc_vpn", "A3-d 回路")):
         vsh = vm + "_shift"
         if not all(a in arms for a in ("full_gc", vm, vsh)):
             continue
@@ -937,7 +950,7 @@ def main() -> int:
         av["pass"] = bool(av["ratio_vp"] >= 0.95 and av["ratio_shift"] >= 0.95)
         log(f"[{tag}判定] {vm} / full_gc = {av['ratio_vp']:.3f}（配对 {w} 比 {l}）；{vsh} / {vm} = {av['ratio_shift']:.3f}；"
             f"位姿误差 " + "，".join(f"{a} {x:.3f}" for a, x in av["pose_err"].items()) + " → " + ("成立" if av["pass"] else "不成立"))
-        summary["a3_verdict" if vm == "full_gc_vp" else "a3c_verdict"] = av
+        summary[{"full_gc_vp": "a3_verdict", "full_gc_vpm": "a3c_verdict", "full_gc_vpn": "a3d_verdict"}[vm]] = av
     for gm, tag in (("full_g", "T11g-2"), ("full_gc", "T11g-3 回路")):
         gsh = gm + "_shift"
         if not all(a in arms for a in ("full", gm, gsh)):
