@@ -62,7 +62,12 @@ PMODE = {"full_p50": "p50", "full_pstruct": "pstruct", "full_detstruct": "detstr
 CF_ARMS = ("full", "full_v", "full_v4", "full_pstruct", "full_detstruct", "full_g", "full_gc")
 T11G3_NS = "dirchk-t11g3-eval"
 A3_NS = "dirchk-a3-eval"
-B_DEV_NS, B_FINAL_NS = "dirchk-b-dev", "dirchk-b-final"    # 放大计划阶段 B：dev 在冻结前测耗时与波动；final 只在冻结核对通过后生成
+B_DEV_NS, B_FINAL_NS = "dirchk-b-dev", "dirchk-b-final"
+A3C_NS = "dirchk-a3c-eval"
+# 放大计划 A3-c：视觉柱子的建图（_vpm）。新柱子先待定，看到 CONFIRM_P 次才转正，待定的不参与位姿修正和规划，
+# 连续 DROP_P 步没再看到就删；新柱子只从 NEW_RANGE 内的检测建，NEW_RANGE–POSE_RANGE 的检测只用来修正和细化；
+# 关联上之后按方差加权细化柱子位置。
+CONFIRM_P, DROP_P, NEW_RANGE, POSE_RANGE = 3, 10, 4.5, 5.5    # 放大计划阶段 B：dev 在冻结前测耗时与波动；final 只在冻结核对通过后生成
 
 
 class GDetector:
@@ -413,6 +418,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     sig_c, sig_s = sig_table
     tp = arm.endswith("_tp")                              # 放大计划 A2：每步把估计位姿换成真值位姿（诊断）
     vp = "_vp" in arm                                     # 放大计划 A3：柱子观测换成视觉检测
+    vpm = "_vpm" in arm                                   # 放大计划 A3-c：视觉柱子加待定、细化、限距
     if vp:
         spc, sps = g["sig_p"]
     pmode = PMODE.get(arm[:-3] if tp else arm)
@@ -455,9 +461,33 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             discs_cam, pil_cam = det.observe(a_true, heading, truth, true_pil)
             ch, sh = math.cos(heading), math.sin(heading)
             for cen, rad, _ in pil_cam:
+                rng_ = math.hypot(*cen)
+                if vpm and rng_ > POSE_RANGE:
+                    continue
                 rel = np.array([cen[0] * ch - cen[1] * sh, cen[0] * sh + cen[1] * ch])
-                sp2 = float(np.interp(math.hypot(*cen), spc, sps)) ** 2
+                sp2 = float(np.interp(rng_, spc, sps)) ** 2
                 guess = a_est + rel
+                if vpm:
+                    j = min(range(len(est_map)), key=lambda i: np.hypot(*(np.array(est_map[i][:2]) - guess)), default=None)
+                    if j is not None and np.hypot(*(np.array(est_map[j][:2]) - guess)) < t11a.ASSOC:
+                        m = est_map[j]
+                        if m[5]:                                  # 转正的柱子：先修正位姿
+                            a_obs = np.array(m[:2]) - rel
+                            Rv = sp2 + m[3]
+                            a_est = (a_est * Rv + a_obs * P) / (P + Rv) if P + Rv > 0 else a_est
+                            P = P * Rv / (P + Rv)
+                        ov = P + sp2                              # 再按方差加权细化柱子位置
+                        obs = a_est + rel
+                        m[0], m[1] = (np.array(m[:2]) * ov + obs * m[3]) / (m[3] + ov)
+                        m[3] = m[3] * ov / (m[3] + ov)
+                        m[4] += 1
+                        m[2] += (max(rad, 0.1) - m[2]) / m[4]
+                        m[6] = t
+                        if not m[5] and m[4] >= CONFIRM_P:
+                            m[5] = 1
+                    elif rng_ <= NEW_RANGE:
+                        est_map.append([guess[0], guess[1], max(rad, 0.1), P + sp2, 1, 0, t])
+                    continue
                 j = min(range(len(est_map)), key=lambda i: np.hypot(*(np.array(est_map[i][:2]) - guess)), default=None)
                 if j is not None and np.hypot(*(np.array(est_map[j][:2]) - guess)) < t11a.ASSOC:
                     a_obs = np.array(est_map[j][:2]) - rel
@@ -468,6 +498,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                     est_map[j][2] += (max(rad, 0.1) - est_map[j][2]) / est_map[j][4]
                 else:
                     est_map.append([guess[0], guess[1], max(rad, 0.1), P + sp2, 1])
+            if vpm:                                          # 待定太久没再看到就删
+                est_map[:] = [m for m in est_map if m[5] or t - m[6] <= DROP_P]
         for k in (() if vp else t11a.visible_pillars(a_true, heading, true_pil)):
             if rng.random() < W.P_MISS:
                 continue
@@ -482,7 +514,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                 P = P * Rv / (P + Rv)
             else:
                 est_map.append([guess[0], guess[1], r, P + t11a.OBS_SIGMA ** 2])
-        pillars = tuple((m[0], m[1], m[2]) for m in est_map)
+        used_map = [m for m in est_map if m[5]] if vpm else est_map
+        pillars = tuple((m[0], m[1], m[2]) for m in used_map)
         tracker.pillars = t11a.pad_pillars(pillars)
         pose_var[0] = P
         if vel:
@@ -516,7 +549,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             tracker.step(z, a_est, heading)
         prev_near = record(tracker, rec, t, ep, a_true, a_est, cf_models)
         pred = tracker.predict(t10.H)
-        key = (len(est_map), tuple(round(v, 1) for m in est_map for v in m[:2]))
+        key = (len(used_map), tuple(round(v, 1) for m in used_map for v in m[:2]))
         if key != field_key:
             field, field_key = t10.distance_field(goal, pillars), key
         h, s = t11a.plan(a_est, goal, field, pillars, pred)
@@ -533,12 +566,12 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
         rec["pose_err"].append(float(np.linalg.norm(a_est - a_true)))
         dn = np.linalg.norm(ep.steps[t + 1].positions - a_true, axis=-1)
         if dn.min() < t10.HIT:
-            rec["map"] = map_stats(est_map, true_pil)
+            rec["map"] = map_stats(used_map, true_pil)
             return "collision", rec, int(np.argmin(dn)) in prev_near
         if np.linalg.norm(a_true - goal) < t10.REACH:
-            rec["map"] = map_stats(est_map, true_pil)
+            rec["map"] = map_stats(used_map, true_pil)
             return "success", rec, None
-    rec["map"] = map_stats(est_map, true_pil)
+    rec["map"] = map_stats([m for m in est_map if m[5]] if vpm else est_map, true_pil)
     return "timeout", rec, None
 
 
@@ -633,7 +666,7 @@ def main() -> int:
     ap.add_argument("--pdir", default=None, help="视觉柱子检测的目录（T5 下，放大计划 A3），带 _vp 的臂用")
     ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
     ap.add_argument("--freeze", type=Path, default=None, help="阶段 B final：冻结记录，核对不一致就不跑")
-    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "b-dev", "b-final"), default="t11e",
+    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final"), default="t11e",
                     help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
     ap.add_argument("--diagnostic-allow-unpassed-readout", action="store_true",
                     help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
@@ -663,6 +696,7 @@ def main() -> int:
     setup = {"t11e": setup_episode, "t11d2": t11d2.setup_episode,
              "t11g3": lambda i: setup_episode(i, T11G3_NS, 20261124),
              "a3": lambda i: setup_episode(i, A3_NS, 20261125),
+             "a3c": lambda i: setup_episode(i, A3C_NS, 20261128),
              "b-dev": lambda i: setup_episode(i, B_DEV_NS, 20261126),
              "b-final": lambda i: setup_episode(i, B_FINAL_NS, 20261127)}[args.episodes_from]
     if args.episodes_from == "b-final":                    # 登记段：先核对冻结，再生成 final 回合
@@ -714,7 +748,8 @@ def main() -> int:
         if any(r["decode"] != dec for r in p_runs["runs"]):
             raise RuntimeError(f"{args.pdir} 各种子的柱子解码参数不同")
         A3.PIL_THR, A3.PCL_R, A3.PCL_MIN, A3.FALLBACK = dec["thr"], dec["cluster_r"], dec["cluster_min"], dec["fallback"]
-    ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS, "b-dev": B_DEV_NS, "b-final": B_FINAL_NS}[args.episodes_from]
+    ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS, "a3c": A3C_NS, "b-dev": B_DEV_NS,
+          "b-final": B_FINAL_NS}[args.episodes_from]
     log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
     t11d2_ref = {r["seed"]: r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"]}
@@ -888,19 +923,21 @@ def main() -> int:
         log(f"[T11f 读法] G_p = {lb['G_p']:+.3f}（配对 {w} 比 {l}），G_p50 = {lb['G_p50']:+.3f}，G_d = {lb['G_d']:+.3f}；3 米内速度误差 "
             + "，".join(f"{a} {v:.3f}" for a, v in lb["vel_err"].items()) + f" → {lb['reading']}")
         summary["loc_bound"] = lb
-    if all(a in arms for a in ("full_gc", "full_gc_vp", "full_gc_vp_shift")):
-        w, l = paired(rows, "full_gc_vp", "full_gc")
-        av = {"full_gc": s("full_gc"), "full_gc_vp": s("full_gc_vp"), "full_gc_vp_shift": s("full_gc_vp_shift"),
-              "ratio_vp": s("full_gc_vp") / max(s("full_gc"), 1e-9), "ratio_shift": s("full_gc_vp_shift") / max(s("full_gc_vp"), 1e-9),
-              "paired_vp_vs_gc": [w, l],
-              "pose_err": {a: float(np.mean([r[a].get("pose_err_mean", math.nan) for r in rows])) for a in ("full_gc", "full_gc_vp", "full_gc_vp_shift")},
+    for vm, tag in (("full_gc_vp", "A3 回路"), ("full_gc_vpm", "A3-c 回路")):
+        vsh = vm + "_shift"
+        if not all(a in arms for a in ("full_gc", vm, vsh)):
+            continue
+        w, l = paired(rows, vm, "full_gc")
+        av = {"main": vm, "full_gc": s("full_gc"), vm: s(vm), vsh: s(vsh),
+              "ratio_vp": s(vm) / max(s("full_gc"), 1e-9), "ratio_shift": s(vsh) / max(s(vm), 1e-9), "paired_vp_vs_gc": [w, l],
+              "pose_err": {a: float(np.mean([r[a].get("pose_err_mean", math.nan) for r in rows])) for a in ("full_gc", vm, vsh)},
               "map": {a: {k: float(np.mean([r[a]["map"][k] for r in rows if r[a].get("map") and r[a]["map"][k] is not None]))
                           for k in ("center_err_median", "radius_err_median", "phantom_per_ep", "missing_per_ep")}
-                      for a in ("full_gc", "full_gc_vp", "full_gc_vp_shift")}}
+                      for a in ("full_gc", vm, vsh)}}
         av["pass"] = bool(av["ratio_vp"] >= 0.95 and av["ratio_shift"] >= 0.95)
-        log(f"[A3 回路判定] full_gc_vp / full_gc = {av['ratio_vp']:.3f}（配对 {w} 比 {l}）；full_gc_vp_shift / full_gc_vp = {av['ratio_shift']:.3f}；"
+        log(f"[{tag}判定] {vm} / full_gc = {av['ratio_vp']:.3f}（配对 {w} 比 {l}）；{vsh} / {vm} = {av['ratio_shift']:.3f}；"
             f"位姿误差 " + "，".join(f"{a} {x:.3f}" for a, x in av["pose_err"].items()) + " → " + ("成立" if av["pass"] else "不成立"))
-        summary["a3_verdict"] = av
+        summary["a3_verdict" if vm == "full_gc_vp" else "a3c_verdict"] = av
     for gm, tag in (("full_g", "T11g-2"), ("full_gc", "T11g-3 回路")):
         gsh = gm + "_shift"
         if not all(a in arms for a in ("full", gm, gsh)):
