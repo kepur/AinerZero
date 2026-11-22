@@ -6,6 +6,8 @@
 带 _v4 的臂（T11e-1e，--v4dir）：t−3…t 四帧朝向都不变时用 4 帧读出，否则（或 4 帧读出说 t−3 帧看不到时）按上面退回两帧读出。
 臂：struct90m（参照）、full（T11d-2 做法）、full_v（主臂）、full_v_shift、full_v_prior、full_prior；SAFE 都是 0.85。
 另报回路内反事实预测误差：同一跟踪状态下分别用学到的模型和手写规则预测 10 步，按该盘这 10 步里有没有盘盘碰撞分开。
+T11f 定位上限臂（只在 T11d-2 的回合上做诊断）：full_p50（配对上的视觉检测误差减半）、full_pstruct（配对上的换成真值 + 0.05）、
+full_detstruct（整个换成结构化检测），见 BOARD.md 的 T11f 细化。
 开跑时先在 T11d-2 的前 20 个回合上用本文件抄写的 full 循环复现 T11d-2（种子 0），不一致就停。
 判据见 reports/V9-DIRECTION-CHECK/BOARD.md 的 T11e-2 细化。
 
@@ -41,7 +43,8 @@ import t11c2b  # noqa: E402
 import t11d  # noqa: E402
 import t11d2  # noqa: E402
 import t11e1 as E  # noqa: E402
-import t11e1e as E4  # noqa: E402  （导入时经 t11e1b 把 E 的一步缩放设成 0.02 / 0.01；main 仍按登记的 scales 逐种子设）
+import t11e1e as E4  # noqa: E402
+import t11c1  # noqa: E402  （导入时经 t11e1b 把 E 的一步缩放设成 0.02 / 0.01；main 仍按登记的 scales 逐种子设）
 from ainerzero.v9.experiments.s4.assign import hungarian  # noqa: E402
 
 ARMS = ("struct90m", "full", "full_v", "full_v_shift", "full_v_prior", "full_prior")
@@ -51,6 +54,20 @@ MAX_DH = 0.3
 CF_H = 10
 REPRO_N = 20
 AGE_EDGES = (0, 3, 6, 11, 21)
+PMODE = {"full_p50": "p50", "full_pstruct": "pstruct", "full_detstruct": "detstruct"}
+CF_ARMS = ("full", "full_v", "full_v4", "full_pstruct", "full_detstruct")
+
+
+def sharpen(z, tm, mode, rng):
+    """与真盘一一配对（匈牙利，≤ t11c1.MATCH）的检测：p50 误差缩一半；pstruct 换成真值 + W.SIGMA 噪声。误检不动。"""
+    if not len(z) or not len(tm):
+        return z
+    d = np.linalg.norm(z[:, None, :] - tm[None], axis=-1)
+    out = z.copy()
+    for r, c in sorted(hungarian(d)):
+        if d[r, c] <= t11c1.MATCH:
+            out[r] = tm[c] + (0.5 * (z[r] - tm[c]) if mode == "p50" else rng.normal(0.0, W.SIGMA, 2))
+    return out
 
 
 def setup_episode(i):
@@ -297,6 +314,11 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     heading = math.atan2(goal[1] - start[1], goal[0] - start[0])
     est_map: list[list] = []
     sig_c, sig_s = sig_table
+    pmode = PMODE.get(arm)
+    if pmode == "p50":
+        sig_s = np.maximum(W.SIGMA, 0.5 * np.asarray(sig_s))
+    elif pmode in ("pstruct", "detstruct"):
+        sig_c, sig_s = np.array([0.0, 1.0]), np.array([W.SIGMA, W.SIGMA])
     pose_var = [0.0]
     sigma_fn = lambda r: float(math.sqrt(np.interp(r, sig_c, sig_s) ** 2 + pose_var[0]))  # noqa: E731
     shift = t5.SHIFT_ALL if arm.endswith("_shift") else None
@@ -354,7 +376,12 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                         rec["vel_read_err4"].append(e_)
             tracker.step(z, a_est, heading, zv, sv)
         else:
-            z = t11d.vis_detect(det, a_true, a_est, heading, truth, true_pil)
+            if pmode == "detstruct":
+                z = t11c2.detect90(a_true, heading, truth, true_pil, rng) - a_true + a_est
+            else:
+                z = t11d.vis_detect(det, a_true, a_est, heading, truth, true_pil)
+                if pmode:
+                    z = sharpen(z, truth - a_true + a_est, pmode, rng)
             tracker.step(z, a_est, heading)
         prev_near = record(tracker, rec, t, ep, a_true, a_est, cf_models)
         pred = tracker.predict(t10.H)
@@ -462,6 +489,8 @@ def main() -> int:
     t0 = time.time()
     safe0 = t10.SAFE
     arms = args.arms.split(",")
+    if any(a in PMODE for a in arms) and args.episodes_from != "t11d2":
+        raise RuntimeError("定位上限臂只在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
     if args.diagnostic_allow_unpassed_readout and args.episodes_from != "t11d2":
         raise RuntimeError("读出没过判据时只能在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
     setup = setup_episode if args.episodes_from == "t11e" else t11d2.setup_episode
@@ -476,7 +505,8 @@ def main() -> int:
     v4_runs = json.loads((HERE.parent / "T5" / args.v4dir / "results.json").read_text()) if args.v4dir else None
     main_v = "full_v4" if has4 else "full_v"
     gate_dir, gate_runs = (args.v4dir, v4_runs) if has4 else (args.vdir, v_runs)
-    if not gate_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
+    needs_gate = any("_v" in a for a in arms)                 # T11f 的定位上限臂不用速度读出
+    if needs_gate and not gate_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
         raise RuntimeError(f"{gate_dir} 没有判为成立，按细化不跑 T11e-2")
     mode4 = (v4_runs.get("verdict", {}).get("adopted") or "v3") if v4_runs else None
     ns = EVAL_NS if args.episodes_from == "t11e" else t11d2.EVAL_NS
@@ -556,7 +586,7 @@ def main() -> int:
                            for i, (ep, s, g) in enumerate(episodes)]
                 else:
                     model = Mo.bounce if arm.endswith("_prior") else m_self
-                    cfm = {"learned": m_self, "prior": Mo.bounce} if arm in ("full", "full_v", "full_v4") else None
+                    cfm = {"learned": m_self, "prior": Mo.bounce} if arm in CF_ARMS else None
                     res = [run_full(arm, ep, s, g, model, pnet, vnet, np.random.default_rng([seed, i, 13]), calib, (sc, ss),
                                     sv_table, cfm, v4) for i, (ep, s, g) in enumerate(episodes)]
             finally:
@@ -583,7 +613,8 @@ def main() -> int:
     summary = {"mean_success": {a: s(a) for a in arms}, "paired": {}}
     for a, b in (("full_v", "full"), ("full_v", "full_v_prior"), ("full", "full_prior"), ("full_v_shift", "full_v"),
                  ("struct90m", "full_v"), ("full_v4", "full"), ("full_v4", "full_v"), ("full_v4", "full_v4_prior"),
-                 ("full_v4_shift", "full_v4"), ("struct90m", "full_v4")):
+                 ("full_v4_shift", "full_v4"), ("struct90m", "full_v4"), ("full_p50", "full"), ("full_pstruct", "full"),
+                 ("full_detstruct", "full"), ("full_detstruct", "full_pstruct")):
         if a in arms and b in arms:
             w, l = paired(rows, a, b)
             summary["paired"][f"{a} vs {b}"] = {"diff": s(a) - s(b), "wins": w, "losses": l}
@@ -595,6 +626,19 @@ def main() -> int:
         log(f"[回路诊断判读] full_v4 − full = {diag['gain']:+.3f}（配对 {w} 比 {l}）；3 米内速度误差 {diag['vel_err_full_v4']:.3f} 对 "
             f"{diag['vel_err_full']:.3f} → {'满足，可跑 T11e-2' if diag['pass'] else '不满足'}")
         summary["loop_diag"] = diag
+    if all(a in arms for a in ("full", "full_p50", "full_pstruct", "full_detstruct")):
+        w, l = paired(rows, "full_pstruct", "full")
+        lb = {"G_p": s("full_pstruct") - s("full"), "G_p50": s("full_p50") - s("full"), "G_d": s("full_detstruct") - s("full"),
+              "paired_pstruct": [w, l], "vel_err": {a: ve(a) for a in ("full", "full_p50", "full_pstruct", "full_detstruct")}}
+        if lb["G_p"] >= 0.05 and w >= 2 * l:
+            lb["reading"] = "定位值得修：目标" + ("误差减半" if lb["G_p50"] >= 0.5 * lb["G_p"] else "接近结构化")
+        elif lb["G_p"] < 0.03:
+            lb["reading"] = "定位不是主因：" + ("毛病在漏检、误检" if lb["G_d"] - lb["G_p"] >= 0.05 else "视觉检测已不是瓶颈")
+        else:
+            lb["reading"] = "在两者之间，交用户定"
+        log(f"[T11f 读法] G_p = {lb['G_p']:+.3f}（配对 {w} 比 {l}），G_p50 = {lb['G_p50']:+.3f}，G_d = {lb['G_d']:+.3f}；3 米内速度误差 "
+            + "，".join(f"{a} {v:.3f}" for a, v in lb["vel_err"].items()) + f" → {lb['reading']}")
+        summary["loc_bound"] = lb
     sh = main_v + "_shift"
     if all(a in arms for a in ("full", main_v, sh)):
         w, l = paired(rows, main_v, "full")
