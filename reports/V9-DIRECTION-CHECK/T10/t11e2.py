@@ -109,8 +109,9 @@ def fit_sigma_g(pnet, gnet, cal_g, cal):
     return np.array(centers), np.array(sig), len(rs)
 
 
-def log_det_err(rec, z, truth, a_true, a_est, dh):
-    """T11g-2 诊断：检测与 5 米内真盘一一配对（≤ t11c1.MATCH），记 (真值距离, 单帧误差, 与上一帧的朝向差)。不用随机数。"""
+def log_det_err(rec, z, truth, a_true, a_est, dh, t=-1):
+    """T11g-2 诊断：检测与 5 米内真盘一一配对（≤ t11c1.MATCH），记 (真值距离, 单帧误差, 与上一帧的朝向差, 盘号, 步, 误差 x, 误差 y)。
+    不用随机数。"""
     near = [j for j in range(len(truth)) if np.linalg.norm(truth[j] - a_true) <= 5.0]
     if not len(z) or not near:
         return
@@ -118,7 +119,9 @@ def log_det_err(rec, z, truth, a_true, a_est, dh):
     cost = np.linalg.norm(z[:, None, :] - tm[None], axis=-1)
     for r, c in hungarian(cost):
         if cost[r, c] <= t11c1.MATCH:
-            rec["det_err"].append((float(np.linalg.norm(truth[near[c]] - a_true)), float(cost[r, c]), float(dh)))
+            e = z[r] - tm[c]
+            rec["det_err"].append((float(np.linalg.norm(truth[near[c]] - a_true)), float(cost[r, c]), float(dh),
+                                   int(near[c]), int(t), float(e[0]), float(e[1])))
 
 
 def sharpen(z, tm, mode, rng):
@@ -386,6 +389,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     gmode = "_g" in arm
     if gmode:
         sig_c, sig_s = g[2]                                  # g = (gnet, T11g 距离校准, σ(r) 表)
+        if "_sig" in arm:                                    # T11g-3 诊断：σ(r) 整体放大，如 full_g_sig2
+            sig_s = np.asarray(sig_s) * float(arm.split("_sig")[1].split("_")[0])
     pose_var = [0.0]
     sigma_fn = lambda r: float(math.sqrt(np.interp(r, sig_c, sig_s) ** 2 + pose_var[0]))  # noqa: E731
     shift = t5.SHIFT_ALL if arm.endswith("_shift") else None
@@ -451,7 +456,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                 z = t11d.vis_detect(det, a_true, a_est, heading, truth, true_pil)
                 if pmode:
                     z = sharpen(z, truth - a_true + a_est, pmode, rng)
-            log_det_err(rec, z, truth, a_true, a_est, 0.0 if last_h is None else abs(E.wrap(heading - last_h)))
+            log_det_err(rec, z, truth, a_true, a_est, 0.0 if last_h is None else abs(E.wrap(heading - last_h)), t)
             last_h = heading
             tracker.step(z, a_est, heading)
         prev_near = record(tracker, rec, t, ep, a_true, a_est, cf_models)
@@ -515,6 +520,21 @@ def summarize(res, sec):
             m = (de[:, 0] >= lo) & (de[:, 0] < hi)
             v["det_err"][f"{lo}-{hi}"] = {"all": med(de[m, 1]), "same_heading": med(de[m & (de[:, 2] <= 1e-6), 1]),
                                           "turned": med(de[m & (de[:, 2] > 1e-6), 1])}
+        if de.shape[1] >= 7:                                 # 拖尾与相邻帧跳动（同一回合同一个盘的相邻两步，都在 3 米内）
+            m3 = de[:, 0] <= 3
+            v["det_err"]["p90_within3"] = float(np.percentile(de[m3, 1], 90)) if m3.any() else None
+            v["det_err"]["frac_gt0.2_within3"] = float(np.mean(de[m3, 1] > 0.2)) if m3.any() else None
+            jit, e0, e1 = [], [], []
+            for r in res:
+                d = {(int(x[3]), int(x[4])): x for x in r[1].get("det_err", []) if x[0] <= 3}
+                for (j, t), x in d.items():
+                    y = d.get((j, t - 1))
+                    if y is not None:
+                        jit.append(math.hypot(x[5] - y[5], x[6] - y[6]) / W.DT)
+                        e0 += [y[5], y[6]]; e1 += [x[5], x[6]]
+            v["det_err"]["jitter_median"] = med(jit)
+            v["det_err"]["jitter_p90"] = float(np.percentile(jit, 90)) if jit else None
+            v["det_err"]["lag1_corr"] = float(np.corrcoef(e0, e1)[0, 1]) if len(e0) > 10 else None
     cf = [x for r in res for x in r[1]["cf"]]
     if cf:
         v["cf"] = {}
@@ -706,6 +726,9 @@ def main() -> int:
                 dv_ = v["det_err"]
                 ex += (f" | 单帧定位误差 3 米内 {dv_['within3']:.3f}、5 米内 {dv_['within5']:.3f}（转过的帧占 {dv_['frac_turned']:.2f}；"
                        + "，".join(f"{b} 米 同朝向 {dv_[b]['same_heading']} 转过 {dv_[b]['turned']}" for b in ("0.0-1.5", "1.5-3.0", "3.0-5.0")) + "）")
+                if dv_.get("jitter_median") is not None:
+                    ex += (f" | 3 米内 p90 {dv_['p90_within3']:.3f}、>0.2 占 {dv_['frac_gt0.2_within3']:.3f}；相邻帧跳动/DT 中位 {dv_['jitter_median']:.3f}"
+                           f" p90 {dv_['jitter_p90']:.3f}，误差相邻帧相关 {dv_['lag1_corr']:.2f}")
             if "cf" in v:
                 ex += " | 反事实 10 步误差 " + "，".join(f"{k} {x['median']:.3f}（{x['n']}）" for k, x in v["cf"].items() if x["median"] is not None)
             log(f"[s{seed} {arm}] 成功 {v['success']:.2f} 撞上 {v['collision']:.2f} 超时 {v['timeout']:.2f} | 近处速度误差 "
