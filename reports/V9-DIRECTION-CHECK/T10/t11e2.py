@@ -1,0 +1,517 @@
+"""T11e-2（方向验证板，探索，不算证据）：检测器的速度读出接进合跑，在新回合上验证。
+
+速度读出来自 T11e-1b（T5/t11e1b/ckpt/detv-s{seed}，可用 --vdir 换），σ_v(r) 用它在校准集上的拟合，再加里程计噪声 (0.02 / 0.1)²。
+跟踪器同 T11c-2b 的轨迹管理，另加：有读数的检测用 4 维观测（位置 + 速度）更新；新轨迹有读数时初始速度取读出值加扰动。
+相邻两帧朝向变化超过 0.3、或第一帧，不用读数。
+臂：struct90m（参照）、full（T11d-2 做法）、full_v（主臂）、full_v_shift、full_v_prior、full_prior；SAFE 都是 0.85。
+另报回路内反事实预测误差：同一跟踪状态下分别用学到的模型和手写规则预测 10 步，按该盘这 10 步里有没有盘盘碰撞分开。
+开跑时先在 T11d-2 的前 20 个回合上用本文件抄写的 full 循环复现 T11d-2（种子 0），不一致就停。
+判据见 reports/V9-DIRECTION-CHECK/BOARD.md 的 T11e-2 细化。
+
+用法（仓库根目录）：
+    .venv/bin/python reports/V9-DIRECTION-CHECK/T10/t11e2.py --out reports/V9-DIRECTION-CHECK/T10/t11e2
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+import time
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / "T5"))
+
+import t10  # noqa: E402
+from t10 import G, L, Mo, W  # noqa: E402
+import t5  # noqa: E402
+import t11a  # noqa: E402
+import t11b2  # noqa: E402
+import t11c1b  # noqa: E402
+import t11c1c  # noqa: E402
+import t11c2  # noqa: E402
+import t11c2b  # noqa: E402
+import t11d  # noqa: E402
+import t11d2  # noqa: E402
+import t11e1 as E  # noqa: E402
+from ainerzero.v9.experiments.s4.assign import hungarian  # noqa: E402
+
+ARMS = ("struct90m", "full", "full_v", "full_v_shift", "full_v_prior", "full_prior")
+SAFE_MAIN = 0.85
+EVAL_NS = "dirchk-t11e-eval"
+MAX_DH = 0.3
+CF_H = 10
+REPRO_N = 20
+AGE_EDGES = (0, 3, 6, 11, 21)
+
+
+def setup_episode(i):
+    """同 t10.setup_episode，只换命名空间与起终点随机数。"""
+    ep = W.generate_episode(EVAL_NS, i, 6)
+    rng = np.random.default_rng([20261123, i])
+    pil = ep.pillars
+    while True:
+        s = rng.uniform(1, 9, 2); g = rng.uniform(1, 9, 2)
+        if (t10.free_point(s, pil, 0.2) and t10.free_point(g, pil, 0.2) and np.linalg.norm(s - g) >= 5
+                and np.linalg.norm(ep.steps[0].positions - s, axis=-1).min() > 1.0):
+            return ep, s, g
+
+
+class VelDetector:
+    """位置：原检测器 + T11c-1c 解码（与 t11d.vis_detect 逐位相同）；速度：读出网络在同一连通块上读 Δr、Δb。"""
+
+    def __init__(self, pnet, vnet, appearance, calib):
+        self.pnet, self.vnet, self.appearance = pnet, vnet, appearance
+        self.centers, self.offs = calib
+        self.prev, self.prev_h = None, None
+
+    def frame(self, agent, heading, positions, pillars):
+        kw = {} if self.appearance is None else {"appearance": self.appearance}
+        img, _ = t5.render((float(agent[0]), float(agent[1]), heading), positions, pillars, width=224, height=224, **kw)
+        return t5.to_uint8(img)
+
+    def __call__(self, a_cam, a_map, heading, positions, pillars, ego_disp):
+        import mlx.core as mx
+        cur = self.frame(a_cam, heading, positions, pillars)
+        first = self.prev is None
+        prev, h_prev = (cur, heading) if first else (self.prev, self.prev_h)
+        self.prev, self.prev_h = cur, heading
+        x = mx.array(t5.to_patches(np.stack([prev, cur])[None]))
+        o4 = np.array(self.pnet(x))[0]
+        o7 = np.array(self.vnet(x))[0]
+        use_v = not first and abs(E.wrap(heading - h_prev)) <= MAX_DH
+        z, zv, rr = [], [], []
+        c, s = math.cos(heading), math.sin(heading)
+        for p, comp, w in E.decode_with_comps(o4, self.centers, self.offs):
+            z.append((a_map[0] + p[0] * c - p[1] * s, a_map[1] + p[0] * s + p[1] * c))
+            rr.append(float(math.hypot(*p)))
+            ro = E.readout(o7, comp, w) if use_v else None
+            zv.append(None if ro is None else E.velocity_from(p, heading, h_prev, ro[0], ro[1], ego_disp))
+        return np.array(z).reshape(-1, 2), zv, rr
+
+
+class ManagedTrackerV(t11c2b.ManagedTracker):
+    """t11c2b.ManagedTracker，另收每个检测的速度读数（None 表示没有）与其每轴噪声。"""
+
+    def _update4(self, k, q, v, sig, sigv):
+        M = self.P.shape[0]
+        X = np.concatenate([self.P[:, k], self.V[:, k]], 1)
+        A = X - X.mean(0)
+        Pxz = A.T @ A / (M - 1)
+        R = np.diag([sig ** 2, sig ** 2, sigv ** 2, sigv ** 2])
+        K = Pxz @ np.linalg.inv(Pxz + R)
+        obs = np.concatenate([q, v])
+        zp = obs + self.rng.normal(0.0, 1.0, (M, 4)) * np.array([sig, sig, sigv, sigv])
+        X = X + (zp - X) @ K.T
+        self.P[:, k], self.V[:, k] = X[:, :2], X[:, 2:]
+
+    def step(self, z, a, heading, zv=None, sv=None):
+        z = np.asarray(z, float).reshape(-1, 2)
+        zv = [None] * len(z) if zv is None else zv
+        cfg = self.cfg
+        if self.P.shape[1]:
+            self.P, self.V = t10.FL._predict(self.P, self.V, self.model, self.pillars, cfg, self.rng)
+        sig = [self.sigma_fn(float(np.linalg.norm(q - a))) for q in z]
+        assign = {}
+        if self.P.shape[1] and len(z):
+            mu = self.P.mean(0)
+            dist = np.linalg.norm(z[:, None, :] - mu[None], axis=-1)
+            for r, c in hungarian(dist):
+                if dist[r, c] <= max(cfg.gate_base, 3 * sig[r]) + cfg.gate_grow * W.DT * (self.t - self.last[c]):
+                    assign[r] = c
+        hit = set(assign.values())
+        for r in range(len(z)):
+            if r in assign:
+                k = assign[r]
+                if zv[r] is None:
+                    self._update(k, z[r], sig[r])
+                else:
+                    self._update4(k, z[r], np.asarray(zv[r], float), sig[r], sv[r])
+                self.last[k] = self.t; self.hits[k] += 1; self.miss[k] = 0
+            else:
+                M = cfg.members
+                newP = z[r] + self.rng.normal(0.0, sig[r], (M, 1, 2))
+                if zv[r] is None:
+                    ang = self.rng.uniform(0.0, 2 * math.pi, M)
+                    spd = self.rng.uniform(*cfg.speed, M)
+                    newV = np.stack([np.cos(ang) * spd, np.sin(ang) * spd], 1)[:, None, :]
+                else:
+                    newV = (np.asarray(zv[r], float) + self.rng.normal(0.0, sv[r], (M, 2)))[:, None, :]
+                self.P = np.concatenate([self.P, newP], 1); self.V = np.concatenate([self.V, newV], 1)
+                self.last.append(self.t); self.born.append(self.t); self.hits.append(1)
+                self.conf.append(False); self.miss.append(0)
+        mu = self.P.mean(0) if self.P.shape[1] else np.zeros((0, 2))
+        keep = []
+        for k in range(self.P.shape[1]):
+            if not self.conf[k]:
+                if self.hits[k] >= t11c2b.CONFIRM_HITS:
+                    self.conf[k] = True
+                elif self.t - self.born[k] >= t11c2b.CONFIRM_WINDOW - 1:
+                    continue
+            elif k not in hit and self._in_region(mu[k], a, heading):
+                self.miss[k] += 1
+                if self.miss[k] >= t11c2b.DELETE_MISSES:
+                    continue
+            keep.append(k)
+        if len(keep) != self.P.shape[1]:
+            self.P, self.V = self.P[:, keep], self.V[:, keep]
+            for name in ("last", "born", "hits", "conf", "miss"):
+                setattr(self, name, [getattr(self, name)[k] for k in keep])
+        self.t += 1
+
+
+def contact_class(ep, t, j):
+    disk = other = False
+    for s in range(t, min(t + CF_H, len(ep.steps) - 1)):
+        for kind, i, k in ep.steps[s].contacts:
+            if kind == "disk" and j in (i, k):
+                disk = True
+            elif kind != "disk" and i == j:
+                other = True
+    return "disk" if disk else ("wall_pillar" if other else "none")
+
+
+def record(tracker, rec, t, ep, a_true, a_est, cf_models):
+    truth, vtrue = ep.steps[t].positions, ep.steps[t].velocities
+    truth_map = truth - a_true + a_est
+    ks = [k for k in tracker.confirmed() if tracker.t - 1 - tracker.last[k] < t11c2.ACTIVE]
+    mu, vmu = (tracker.P.mean(0), tracker.V.mean(0)) if tracker.P.shape[1] else (np.zeros((0, 2)), np.zeros((0, 2)))
+    prev_near = {}
+    for j, q in enumerate(truth):
+        if np.linalg.norm(q - a_true) > t11c2.COVER_R:
+            continue
+        rec["near"] += 1
+        if ks:
+            d = np.linalg.norm(mu[ks] - truth_map[j], axis=-1)
+            i = int(np.argmin(d))
+            if d[i] <= t11c2.COVER_D:
+                ve = float(np.linalg.norm(vmu[ks[i]] - vtrue[j]))
+                rec["trk"].append((tracker.t - 1 - tracker.born[ks[i]], ve)); prev_near[j] = ve
+    if cf_models and ks and t + CF_H < len(ep.steps):
+        conf = tracker.confirmed()
+        fut = ep.steps[t + CF_H].positions - a_true + a_est
+        pairs = []
+        for k in ks:
+            d = np.linalg.norm(truth_map - mu[k], axis=-1)
+            j = int(np.argmin(d))
+            if d[j] <= t11c2.COVER_D:
+                pairs.append((conf.index(k), j))
+        if pairs:
+            for name, m in cf_models.items():
+                p, v = mu[conf][None], vmu[conf][None]
+                for _ in range(CF_H):
+                    p, v = m(p, v, tracker.pillars)[:2]
+                for ci, j in pairs:
+                    rec["cf"].append((name, contact_class(ep, t, j), float(np.linalg.norm(p[0, ci] - fut[j]))))
+    return prev_near
+
+
+def run_struct(ep, start, goal, model, rng, cf_models):
+    """照抄 t11c2b.run_episode 的 struct90m（同 t11e_diag），只多记录。"""
+    rec = {"near": 0, "trk": [], "cf": []}
+    pil = ep.pillars
+    field = t10.distance_field(goal, pil)
+    a = start.copy()
+    heading = math.atan2(goal[1] - a[1], goal[0] - a[0])
+    tracker = t11c2b.ManagedTracker(model, pil, rng, lambda r: W.SIGMA, t11c2b.REGION["struct90m"])
+    for t in range(t10.MAX_STEPS):
+        z = t11c2.detect90(a, heading, ep.steps[t].positions, pil, rng)
+        tracker.step(z, a, heading)
+        prev_near = record(tracker, rec, t, ep, a, a, cf_models)
+        pred = tracker.predict(t10.H)
+        h, s = t10.plan(a, goal, field, pil, pred)
+        if s > 0:
+            heading = h
+            a = a + np.array([math.cos(h), math.sin(h)]) * s
+        dn = np.linalg.norm(ep.steps[t + 1].positions - a, axis=-1)
+        if dn.min() < t10.HIT:
+            return "collision", rec, int(np.argmin(dn)) in prev_near
+        if np.linalg.norm(a - goal) < t10.REACH:
+            return "success", rec, None
+    return "timeout", rec, None
+
+
+def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sigv_table, cf_models):
+    """照抄 t11d.run_full；带 _v 的臂换成 VelDetector + ManagedTrackerV。"""
+    vel = "_v" in arm
+    rec = {"near": 0, "trk": [], "cf": [], "pose_err": [], "n_det": 0, "n_vel": 0, "vel_read_err": []}
+    true_pil = ep.pillars
+    a_true = start.copy()
+    a_est, P = start.copy(), 0.0
+    heading = math.atan2(goal[1] - start[1], goal[0] - start[0])
+    est_map: list[list] = []
+    sig_c, sig_s = sig_table
+    pose_var = [0.0]
+    sigma_fn = lambda r: float(math.sqrt(np.interp(r, sig_c, sig_s) ** 2 + pose_var[0]))  # noqa: E731
+    shift = t5.SHIFT_ALL if arm.endswith("_shift") else None
+    if vel:
+        tracker = ManagedTrackerV(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["vism"])
+        det = VelDetector(pnet, vnet, shift, calib)
+        vc, vs = sigv_table
+        sigv_fn = lambda r: float(math.sqrt(np.interp(r, vc, vs) ** 2 + (t11a.MOTION_SIGMA / W.DT) ** 2))  # noqa: E731
+    else:
+        tracker = t11c2b.ManagedTracker(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["vism"])
+        det = t11c2.VisualDetector(pnet, shift, calib)
+    field, field_key = None, None
+    ego_disp = np.zeros(2)
+    for t in range(t10.MAX_STEPS):
+        truth = ep.steps[t].positions
+        for k in t11a.visible_pillars(a_true, heading, true_pil):
+            if rng.random() < W.P_MISS:
+                continue
+            cx, cy, r = true_pil[k]
+            rel = np.array([cx, cy]) - a_true + rng.normal(0, t11a.OBS_SIGMA, 2)
+            guess = a_est + rel
+            j = min(range(len(est_map)), key=lambda i: np.hypot(*(np.array(est_map[i][:2]) - guess)), default=None)
+            if j is not None and np.hypot(*(np.array(est_map[j][:2]) - guess)) < t11a.ASSOC:
+                a_obs = np.array(est_map[j][:2]) - rel
+                Rv = t11a.OBS_SIGMA ** 2 + est_map[j][3]
+                a_est = (a_est * Rv + a_obs * P) / (P + Rv) if P + Rv > 0 else a_est
+                P = P * Rv / (P + Rv)
+            else:
+                est_map.append([guess[0], guess[1], r, P + t11a.OBS_SIGMA ** 2])
+        pillars = tuple((m[0], m[1], m[2]) for m in est_map)
+        tracker.pillars = t11a.pad_pillars(pillars)
+        pose_var[0] = P
+        if vel:
+            z, zv, rr = det(a_true, a_est, heading, truth, true_pil, ego_disp)
+            sv = [sigv_fn(r) for r in rr]
+            rec["n_det"] += len(z); rec["n_vel"] += sum(v is not None for v in zv)
+            tm = truth - a_true + a_est
+            for q, v in zip(z, zv):
+                if v is None:
+                    continue
+                d = np.linalg.norm(tm - q, axis=-1); j = int(np.argmin(d))
+                if d[j] <= t11c2.COVER_D and np.linalg.norm(truth[j] - a_true) <= t11c2.COVER_R:
+                    rec["vel_read_err"].append(float(np.linalg.norm(v - ep.steps[t].velocities[j])))
+            tracker.step(z, a_est, heading, zv, sv)
+        else:
+            z = t11d.vis_detect(det, a_true, a_est, heading, truth, true_pil)
+            tracker.step(z, a_est, heading)
+        prev_near = record(tracker, rec, t, ep, a_true, a_est, cf_models)
+        pred = tracker.predict(t10.H)
+        key = (len(est_map), tuple(round(v, 1) for m in est_map for v in m[:2]))
+        if key != field_key:
+            field, field_key = t10.distance_field(goal, pillars), key
+        h, s = t11a.plan(a_est, goal, field, pillars, pred)
+        ego_disp = np.zeros(2)
+        if s > 0:
+            heading = h
+            cmd = np.array([math.cos(h), math.sin(h)]) * s
+            ego_disp = cmd
+            a_est = a_est + cmd
+            P += t11a.MOTION_SIGMA ** 2
+            new_true = a_true + cmd + rng.normal(0, t11a.MOTION_SIGMA, 2)
+            if t10.free_point(new_true, true_pil):
+                a_true = new_true
+        rec["pose_err"].append(float(np.linalg.norm(a_est - a_true)))
+        dn = np.linalg.norm(ep.steps[t + 1].positions - a_true, axis=-1)
+        if dn.min() < t10.HIT:
+            return "collision", rec, int(np.argmin(dn)) in prev_near
+        if np.linalg.norm(a_true - goal) < t10.REACH:
+            return "success", rec, None
+    return "timeout", rec, None
+
+
+def bin_label(x):
+    for lo, hi in zip(AGE_EDGES, AGE_EDGES[1:] + (None,)):
+        if hi is None or x < hi:
+            return f"{lo}+" if hi is None else f"{lo}-{hi - 1}"
+
+
+def summarize(res, sec):
+    outc = [r[0] for r in res]
+    trk = [x for r in res for x in r[1]["trk"]]
+    med = lambda x: float(np.median(x)) if len(x) else None  # noqa: E731
+    v = {"success": outc.count("success") / len(outc), "collision": outc.count("collision") / len(outc),
+         "timeout": outc.count("timeout") / len(outc), "near_vel_err_median": med([x[1] for x in trk]),
+         "cover3": len(trk) / max(sum(r[1]["near"] for r in res), 1), "by_age": {}, "outcomes": outc, "sec": round(sec, 1)}
+    groups = {}
+    for x in trk:
+        groups.setdefault(bin_label(x[0]), []).append(x[1])
+    v["by_age"] = {k: {"median": med(g), "frac": len(g) / len(trk)} for k, g in groups.items()}
+    if res[0][1].get("pose_err"):
+        v["pose_err_mean"] = float(np.mean([x for r in res for x in r[1]["pose_err"]]))
+    nd = sum(r[1].get("n_det", 0) for r in res)
+    if nd:
+        v["vel_read_frac"] = sum(r[1]["n_vel"] for r in res) / max(nd, 1)
+        v["vel_read_err_median"] = med([x for r in res for x in r[1]["vel_read_err"]])
+    cf = [x for r in res for x in r[1]["cf"]]
+    if cf:
+        v["cf"] = {}
+        for name in sorted({x[0] for x in cf}):
+            for cls in ("disk", "wall_pillar", "none"):
+                sel = [x[2] for x in cf if x[0] == name and x[1] == cls]
+                v["cf"][f"{name}/{cls}"] = {"median": med(sel), "mean": float(np.mean(sel)) if sel else None, "n": len(sel)}
+    return v
+
+
+def paired(rows, a, b):
+    w = l = 0
+    for r in rows:
+        for x, y in zip(r[a]["outcomes"], r[b]["outcomes"]):
+            w += x == "success" and y != "success"; l += x != "success" and y == "success"
+    return w, l
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--seeds", default="0,1,2")
+    ap.add_argument("--arms", default=",".join(ARMS))
+    ap.add_argument("--episodes", type=int, default=100)
+    ap.add_argument("--samples", type=int, default=20000)
+    ap.add_argument("--steps", type=int, default=1500)
+    ap.add_argument("--n-train-self", type=int, default=400)
+    ap.add_argument("--n-cal", type=int, default=t5.N_EVAL)
+    ap.add_argument("--skip-repro", action="store_true")
+    ap.add_argument("--vdir", default="t11e1b", help="速度读出的目录（T5 下），取其 ckpt 与 results.json")
+    ap.add_argument("--episodes-from", choices=("t11e", "t11d2"), default="t11e",
+                    help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
+    ap.add_argument("--diagnostic-allow-unpassed-readout", action="store_true",
+                    help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
+    args = ap.parse_args()
+    fh = open(t10.LOCK, "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("m0-worker.lock 忙，退出", flush=True)
+        return 75
+    out = args.out if args.out.is_absolute() else t10.ROOT / args.out
+    out.mkdir(parents=True, exist_ok=True)
+    logf = open(out / "log.txt", "w")
+
+    def log(msg):
+        print(msg, flush=True)
+        logf.write(msg + "\n")
+        logf.flush()
+
+    t0 = time.time()
+    safe0 = t10.SAFE
+    arms = args.arms.split(",")
+    if args.diagnostic_allow_unpassed_readout and args.episodes_from != "t11d2":
+        raise RuntimeError("读出没过判据时只能在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
+    setup = setup_episode if args.episodes_from == "t11e" else t11d2.setup_episode
+    episodes = [setup(i) for i in range(args.episodes)]
+    train_eps = [W.generate_episode("dirchk-t10-train", i, 6) for i in range(max(40, args.n_train_self))]
+    fr, _, ag, ps, vs = t11c1b.build(t11c1c.CAL_NS, args.n_cal, t5.EVAL_STRIDE, 3, list(t11c1c.CAL_KINDS), 8)
+    cal_runs = json.loads((HERE.parent / "T5" / "t11c1c" / "results.json").read_text())["runs"]
+    v_runs = json.loads((HERE.parent / "T5" / args.vdir / "results.json").read_text())
+    if not v_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError(f"{args.vdir} 没有判为成立，按细化不跑 T11e-2")
+    ns = EVAL_NS if args.episodes_from == "t11e" else t11d2.EVAL_NS
+    log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
+        f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
+    t11d2_ref = {r["seed"]: r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"]}
+    rows = []
+    for seed in (int(x) for x in args.seeds.split(",")):
+        ts = time.time()
+        L.ROLLOUT_WEIGHTS = (10.0, 1.0, 1.0)          # 与 t11d2.main 相同的建模顺序，模型逐位相同
+        sim_net, _ = L.train("L-int", L.make_pool(train_eps[:40], args.samples, np.random.default_rng(seed), W.physics),
+                             steps=args.steps, batch=64, seed=seed)
+        m_sim = G.gated_model(sim_net, "geo")
+        p_sm, _ = t11b2.pool_from(train_eps[:args.n_train_self], Mo.bounce, np.random.default_rng([seed, 8]), args.samples)
+        sm_net, _ = L.train("L-int", p_sm, steps=args.steps, batch=64, seed=seed)
+        p_it, _ = t11b2.pool_from(train_eps[:args.n_train_self], G.gated_model(sm_net, "geo"), np.random.default_rng([seed, 9]), args.samples)
+        it_net, _ = L.train("L-int", p_it, steps=args.steps, batch=64, seed=seed)
+        m_self = G.gated_model(it_net, "geo")
+        ck = HERE.parent / "T5" / "t11c1b" / "ckpt" / f"detb-s{seed}.safetensors"
+        vck = HERE.parent / "T5" / args.vdir / "ckpt" / f"detv-s{seed}.safetensors"
+        pnet = t11c1b.make_net(seed); pnet.load_weights(str(ck))
+        vrow = next(r for r in v_runs["runs"] if r["seed"] == seed)
+        if vrow.get("head") == 9:                         # T11e-1c：带不确定性通道，读数按它加权
+            import t11e1c as C
+            vnet = C.make_vnet9(seed, ck); vnet.load_weights(str(vck))
+            E.readout = C.readout9
+        else:
+            vnet = E.make_vnet(seed, ck); vnet.load_weights(str(vck))
+        cal = next(r["calibration"] for r in cal_runs if r["seed"] == seed)
+        calib = (np.array(cal["centers"]), np.array(cal["offsets"]))
+        sc, ss, n_pairs = t11c2b.fit_sigma(pnet, calib, (fr, ag, ps, vs))
+        sc_ = vrow.get("scales", {"dr": 0.05, "db": 0.03})       # T11e-1 的缩放是 0.05 / 0.03，T11e-1b 记在结果里
+        E.DR_SCALE, E.DB_SCALE = sc_["dr"], sc_["db"]
+        if hashlib.sha256(vck.read_bytes()).hexdigest() != vrow["vnet_sha256"]:
+            raise RuntimeError(f"detv-s{seed} 与 {args.vdir} 登记的哈希不一致")
+        sv_table = (np.array(vrow["sigma_v"]["centers"]), np.array(vrow["sigma_v"]["sigma"]))
+        row = {"seed": seed, "detector_sha256": hashlib.sha256(ck.read_bytes()).hexdigest(), "vnet_sha256": vrow["vnet_sha256"],
+               "vdir": args.vdir, "scales": sc_,
+               "sigma_table": {"centers": sc.tolist(), "sigma": ss.tolist(), "n_pairs": n_pairs},
+               "sigma_v_table": vrow["sigma_v"]}
+        log(f"[s{seed}] 模型、σ(r)、σ_v(r) 就绪；{time.time() - ts:.0f}s")
+        if seed == 0 and not args.skip_repro:
+            ref = next(r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"] if r["seed"] == 0)
+            t10.SAFE = SAFE_MAIN
+            try:
+                old = [t11d2.setup_episode(i) for i in range(REPRO_N)]
+                got = [run_full("full", ep, s, g, m_self, pnet, None, np.random.default_rng([0, i, 13]), calib, (sc, ss), None, None)[0]
+                       for i, (ep, s, g) in enumerate(old)]
+            finally:
+                t10.SAFE = safe0
+            same = got == ref["full"]["outcomes"][:REPRO_N]
+            row["repro_t11d2_full_first20"] = same
+            log(f"[s0 复现] 抄写的 full 循环在 T11d-2 前 {REPRO_N} 回合上 {'逐回合相同' if same else '不同'}")
+            if not same:
+                raise RuntimeError("抄写的 full 循环与 T11d-2 不一致，停")
+        for arm in arms:
+            ta = time.time()
+            t10.SAFE = SAFE_MAIN
+            try:
+                if arm == "struct90m":
+                    cfm = {"learned": m_sim, "prior": Mo.bounce}
+                    res = [run_struct(ep, s, g, m_sim, np.random.default_rng([seed, i, 12]), cfm)
+                           for i, (ep, s, g) in enumerate(episodes)]
+                else:
+                    model = Mo.bounce if arm.endswith("_prior") else m_self
+                    cfm = {"learned": m_self, "prior": Mo.bounce} if arm in ("full", "full_v") else None
+                    res = [run_full(arm, ep, s, g, model, pnet, vnet, np.random.default_rng([seed, i, 13]), calib, (sc, ss),
+                                    sv_table, cfm) for i, (ep, s, g) in enumerate(episodes)]
+            finally:
+                t10.SAFE = safe0
+            v = summarize(res, time.time() - ta)
+            row[arm] = v
+            if args.episodes_from == "t11d2" and arm in t11d2_ref.get(seed, {}):
+                v["repro_t11d2"] = v["outcomes"] == t11d2_ref[seed][arm]["outcomes"]
+                log(f"[s{seed} {arm}] 与 T11d-2 逐回合{'相同' if v['repro_t11d2'] else '不同'}")
+            ex = ""
+            if "vel_read_frac" in v:
+                ex = f" 有速度读数 {v['vel_read_frac']:.2f}（读数误差 {v['vel_read_err_median']}）"
+            if "cf" in v:
+                ex += " | 反事实 10 步误差 " + "，".join(f"{k} {x['median']:.3f}（{x['n']}）" for k, x in v["cf"].items() if x["median"] is not None)
+            log(f"[s{seed} {arm}] 成功 {v['success']:.2f} 撞上 {v['collision']:.2f} 超时 {v['timeout']:.2f} | 近处速度误差 "
+                f"{v['near_vel_err_median']:.3f}{ex} ({v['sec']}s)")
+        rows.append(row)
+        (out / "results.json").write_text(json.dumps({"runs": rows, "args": {k: str(v) for k, v in vars(args).items()}},
+                                                     ensure_ascii=False, indent=1))
+    s = lambda a: float(np.mean([r[a]["success"] for r in rows]))  # noqa: E731
+    ve = lambda a: float(np.mean([r[a]["near_vel_err_median"] for r in rows]))  # noqa: E731
+    summary = {"mean_success": {a: s(a) for a in arms}, "paired": {}}
+    for a, b in (("full_v", "full"), ("full_v", "full_v_prior"), ("full", "full_prior"), ("full_v_shift", "full_v"),
+                 ("struct90m", "full_v")):
+        if a in arms and b in arms:
+            w, l = paired(rows, a, b)
+            summary["paired"][f"{a} vs {b}"] = {"diff": s(a) - s(b), "wins": w, "losses": l}
+            log(f"[对比] {a} − {b} = {s(a) - s(b):+.3f}（配对 {w} 比 {l}）")
+    if all(a in arms for a in ("full", "full_v", "full_v_shift")):
+        w, l = paired(rows, "full_v", "full")
+        verdict = {"full_v": s("full_v"), "full": s("full"), "full_v_shift": s("full_v_shift"),
+                   "gain": s("full_v") - s("full"), "paired": [w, l], "ratio_shift": s("full_v_shift") / max(s("full_v"), 1e-9),
+                   "vel_err_ratio": ve("full_v") / max(ve("full"), 1e-9)}
+        verdict["pass"] = bool(verdict["gain"] >= 0.05 and w >= 2 * l and verdict["ratio_shift"] >= 0.95
+                               and verdict["vel_err_ratio"] <= 0.7)
+        log(f"[判定] full_v − full = {verdict['gain']:+.3f}（配对 {w} 比 {l}）；full_v_shift / full_v = {verdict['ratio_shift']:.3f}；"
+            f"速度误差比 {verdict['vel_err_ratio']:.3f} → {'成立' if verdict['pass'] else '不成立'}")
+        summary["verdict"] = verdict
+    (out / "results.json").write_text(json.dumps({"runs": rows, "summary": summary,
+                                                 "args": {k: str(v) for k, v in vars(args).items()}}, ensure_ascii=False, indent=1))
+    log(f"[done] {time.time() - t0:.0f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
