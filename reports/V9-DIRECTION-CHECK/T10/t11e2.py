@@ -70,7 +70,10 @@ A3C_NS = "dirchk-a3c-eval"
 CONFIRM_P, DROP_P, NEW_RANGE, POSE_RANGE = 3, 10, 4.5, 5.5
 # 放大计划 A3-d（_vpn）：同 _vpm，但新柱子可从 POSE_RANGE 内的检测建；待定柱子只在「该看到没看到」时记一次漏看
 # （柱心在 90° 视野内、POSE_RANGE 以内、这一步没关联上），漏看 MISS_P 次才删，转出视野的不删。
-MISS_P = 3    # 放大计划阶段 B：dev 在冻结前测耗时与波动；final 只在冻结核对通过后生成
+MISS_P = 3
+# 放大计划 A3-e（_vpnf）：同 _vpn，但修正和细化用到 FAR_RANGE 以内的检测（σ_p 超出拟合范围时按最后两档线性外推），
+# 新柱子看到 CONFIRM_PF 次就转正。
+FAR_RANGE, CONFIRM_PF = 7.0, 2    # 放大计划阶段 B：dev 在冻结前测耗时与波动；final 只在冻结核对通过后生成
 
 
 class GDetector:
@@ -411,7 +414,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     vel = "_v" in arm.replace("_vp", "")                 # _vp（视觉柱子）不是速度读出
     use4 = "_v4" in arm
     rec = {"near": 0, "trk": [], "cf": [], "pose_err": [], "n_det": 0, "n_vel": 0, "vel_read_err": [],
-           "n_vel4": 0, "vel_read_err4": [], "det_err": []}
+           "n_vel4": 0, "vel_read_err4": [], "det_err": [], "blocked": 0, "n_pose_fix": 0}
     last_h = None
     true_pil = ep.pillars
     a_true = start.copy()
@@ -421,10 +424,17 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     sig_c, sig_s = sig_table
     tp = arm.endswith("_tp")                              # 放大计划 A2：每步把估计位姿换成真值位姿（诊断）
     vp = "_vp" in arm                                     # 放大计划 A3：柱子观测换成视觉检测
-    vpn = "_vpn" in arm                                   # 放大计划 A3-d
+    vpnf = "_vpnf" in arm                                 # 放大计划 A3-e
+    vpn = "_vpn" in arm                                   # 放大计划 A3-d（_vpnf 也算）
     vpm = "_vpm" in arm or vpn                            # 放大计划 A3-c：视觉柱子加待定、细化、限距
     if vp:
         spc, sps = g["sig_p"]
+        spc, sps = np.asarray(spc, float), np.asarray(sps, float)
+
+        def sp_fn(r):
+            if vpnf and len(spc) >= 2 and r > spc[-1]:            # A3-e：超出拟合范围按最后两档线性外推
+                return float(sps[-1] + (sps[-1] - sps[-2]) / (spc[-1] - spc[-2]) * (r - spc[-1]))
+            return float(np.interp(r, spc, sps))
     pmode = PMODE.get(arm[:-3] if tp else arm)
     if pmode == "p50":
         sig_s = np.maximum(W.SIGMA, 0.5 * np.asarray(sig_s))
@@ -466,16 +476,17 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             ch, sh = math.cos(heading), math.sin(heading)
             for cen, rad, _ in pil_cam:
                 rng_ = math.hypot(*cen)
-                if vpm and rng_ > POSE_RANGE:
+                if vpm and rng_ > (FAR_RANGE if vpnf else POSE_RANGE):
                     continue
                 rel = np.array([cen[0] * ch - cen[1] * sh, cen[0] * sh + cen[1] * ch])
-                sp2 = float(np.interp(rng_, spc, sps)) ** 2
+                sp2 = sp_fn(rng_) ** 2
                 guess = a_est + rel
                 if vpm:
                     j = min(range(len(est_map)), key=lambda i: np.hypot(*(np.array(est_map[i][:2]) - guess)), default=None)
                     if j is not None and np.hypot(*(np.array(est_map[j][:2]) - guess)) < t11a.ASSOC:
                         m = est_map[j]
                         if m[5]:                                  # 转正的柱子：先修正位姿
+                            rec["n_pose_fix"] += 1
                             a_obs = np.array(m[:2]) - rel
                             Rv = sp2 + m[3]
                             a_est = (a_est * Rv + a_obs * P) / (P + Rv) if P + Rv > 0 else a_est
@@ -487,13 +498,14 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                         m[4] += 1
                         m[2] += (max(rad, 0.1) - m[2]) / m[4]
                         m[6] = t
-                        if not m[5] and m[4] >= CONFIRM_P:
+                        if not m[5] and m[4] >= (CONFIRM_PF if vpnf else CONFIRM_P):
                             m[5] = 1
                     elif rng_ <= (POSE_RANGE if vpn else NEW_RANGE):
                         est_map.append([guess[0], guess[1], max(rad, 0.1), P + sp2, 1, 0, t, 0])
                     continue
                 j = min(range(len(est_map)), key=lambda i: np.hypot(*(np.array(est_map[i][:2]) - guess)), default=None)
                 if j is not None and np.hypot(*(np.array(est_map[j][:2]) - guess)) < t11a.ASSOC:
+                    rec["n_pose_fix"] += 1
                     a_obs = np.array(est_map[j][:2]) - rel
                     Rv = sp2 + est_map[j][3]
                     a_est = (a_est * Rv + a_obs * P) / (P + Rv) if P + Rv > 0 else a_est
@@ -521,6 +533,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             guess = a_est + rel
             j = min(range(len(est_map)), key=lambda i: np.hypot(*(np.array(est_map[i][:2]) - guess)), default=None)
             if j is not None and np.hypot(*(np.array(est_map[j][:2]) - guess)) < t11a.ASSOC:
+                rec["n_pose_fix"] += 1
                 a_obs = np.array(est_map[j][:2]) - rel
                 Rv = t11a.OBS_SIGMA ** 2 + est_map[j][3]
                 a_est = (a_est * Rv + a_obs * P) / (P + Rv) if P + Rv > 0 else a_est
@@ -576,6 +589,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             new_true = a_true + cmd + rng.normal(0, t11a.MOTION_SIGMA, 2)
             if t10.free_point(new_true, true_pil):
                 a_true = new_true
+            else:
+                rec["blocked"] += 1                          # 被真柱子挡住，真实位置没动，估计位置照走
         rec["pose_err"].append(float(np.linalg.norm(a_est - a_true)))
         dn = np.linalg.norm(ep.steps[t + 1].positions - a_true, axis=-1)
         if dn.min() < t10.HIT:
@@ -615,6 +630,9 @@ def summarize(res, sec):
         if n4:
             v["vel4_read_frac"] = n4 / nd
             v["vel4_read_err_median"] = med([x for r in res for x in r[1]["vel_read_err4"]])
+    if "blocked" in res[0][1]:
+        v["blocked_per_ep"] = float(np.mean([r[1]["blocked"] for r in res]))
+        v["pose_fix_per_ep"] = float(np.mean([r[1]["n_pose_fix"] for r in res]))
     mp_ = [r[1]["map"] for r in res if "map" in r[1]]
     if mp_:
         ce = [x for m in mp_ for x in m["center_err"]]; re_ = [x for m in mp_ for x in m["radius_err"]]
