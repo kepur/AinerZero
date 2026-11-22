@@ -109,6 +109,18 @@ def fit_sigma_g(pnet, gnet, cal_g, cal):
     return np.array(centers), np.array(sig), len(rs)
 
 
+def log_det_err(rec, z, truth, a_true, a_est, dh):
+    """T11g-2 诊断：检测与 5 米内真盘一一配对（≤ t11c1.MATCH），记 (真值距离, 单帧误差, 与上一帧的朝向差)。不用随机数。"""
+    near = [j for j in range(len(truth)) if np.linalg.norm(truth[j] - a_true) <= 5.0]
+    if not len(z) or not near:
+        return
+    tm = (truth - a_true + a_est)[near]
+    cost = np.linalg.norm(z[:, None, :] - tm[None], axis=-1)
+    for r, c in hungarian(cost):
+        if cost[r, c] <= t11c1.MATCH:
+            rec["det_err"].append((float(np.linalg.norm(truth[near[c]] - a_true)), float(cost[r, c]), float(dh)))
+
+
 def sharpen(z, tm, mode, rng):
     """与真盘一一配对（匈牙利，≤ t11c1.MATCH）的检测：p50 误差缩一半；pstruct 换成真值 + W.SIGMA 噪声。误检不动。"""
     if not len(z) or not len(tm):
@@ -358,7 +370,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     vel = "_v" in arm
     use4 = "_v4" in arm
     rec = {"near": 0, "trk": [], "cf": [], "pose_err": [], "n_det": 0, "n_vel": 0, "vel_read_err": [],
-           "n_vel4": 0, "vel_read_err4": []}
+           "n_vel4": 0, "vel_read_err4": [], "det_err": []}
+    last_h = None
     true_pil = ep.pillars
     a_true = start.copy()
     a_est, P = start.copy(), 0.0
@@ -438,6 +451,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                 z = t11d.vis_detect(det, a_true, a_est, heading, truth, true_pil)
                 if pmode:
                     z = sharpen(z, truth - a_true + a_est, pmode, rng)
+            log_det_err(rec, z, truth, a_true, a_est, 0.0 if last_h is None else abs(E.wrap(heading - last_h)))
+            last_h = heading
             tracker.step(z, a_est, heading)
         prev_near = record(tracker, rec, t, ep, a_true, a_est, cf_models)
         pred = tracker.predict(t10.H)
@@ -491,6 +506,15 @@ def summarize(res, sec):
         if n4:
             v["vel4_read_frac"] = n4 / nd
             v["vel4_read_err_median"] = med([x for r in res for x in r[1]["vel_read_err4"]])
+    de = [x for r in res for x in r[1].get("det_err", [])]
+    if de:
+        de = np.array(de)
+        v["det_err"] = {"n": int(len(de)), "within3": med(de[de[:, 0] <= 3, 1]), "within5": med(de[:, 1]),
+                        "frac_turned": float(np.mean(de[:, 2] > 1e-6))}
+        for lo, hi in ((0.0, 1.5), (1.5, 3.0), (3.0, 5.0)):
+            m = (de[:, 0] >= lo) & (de[:, 0] < hi)
+            v["det_err"][f"{lo}-{hi}"] = {"all": med(de[m, 1]), "same_heading": med(de[m & (de[:, 2] <= 1e-6), 1]),
+                                          "turned": med(de[m & (de[:, 2] > 1e-6), 1])}
     cf = [x for r in res for x in r[1]["cf"]]
     if cf:
         v["cf"] = {}
@@ -678,6 +702,10 @@ def main() -> int:
                 ex = f" 有速度读数 {v['vel_read_frac']:.2f}（读数误差 {v['vel_read_err_median']}）"
                 if "vel4_read_frac" in v:
                     ex += f"，其中 4 帧 {v['vel4_read_frac']:.2f}（读数误差 {v['vel4_read_err_median']}）"
+            if "det_err" in v:
+                dv_ = v["det_err"]
+                ex += (f" | 单帧定位误差 3 米内 {dv_['within3']:.3f}、5 米内 {dv_['within5']:.3f}（转过的帧占 {dv_['frac_turned']:.2f}；"
+                       + "，".join(f"{b} 米 同朝向 {dv_[b]['same_heading']} 转过 {dv_[b]['turned']}" for b in ("0.0-1.5", "1.5-3.0", "3.0-5.0")) + "）")
             if "cf" in v:
                 ex += " | 反事实 10 步误差 " + "，".join(f"{k} {x['median']:.3f}（{x['n']}）" for k, x in v["cf"].items() if x["median"] is not None)
             log(f"[s{seed} {arm}] 成功 {v['success']:.2f} 撞上 {v['collision']:.2f} 超时 {v['timeout']:.2f} | 近处速度误差 "
