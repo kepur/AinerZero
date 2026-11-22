@@ -47,6 +47,7 @@ import t11e1 as E  # noqa: E402
 import t11e1e as E4  # noqa: E402  （导入时经 t11e1b 把 E 的一步缩放设成 0.02 / 0.01；main 仍按登记的 scales 逐种子设）
 import t11c1  # noqa: E402
 import t11g as TG  # noqa: E402
+import t11g3 as TG3  # noqa: E402
 from ainerzero.v9.experiments.s4.assign import hungarian  # noqa: E402
 
 ARMS = ("struct90m", "full", "full_v", "full_v_shift", "full_v_prior", "full_prior")
@@ -57,14 +58,15 @@ CF_H = 10
 REPRO_N = 20
 AGE_EDGES = (0, 3, 6, 11, 21)
 PMODE = {"full_p50": "p50", "full_pstruct": "pstruct", "full_detstruct": "detstruct"}
-CF_ARMS = ("full", "full_v", "full_v4", "full_pstruct", "full_detstruct", "full_g")
+CF_ARMS = ("full", "full_v", "full_v4", "full_pstruct", "full_detstruct", "full_g", "full_gc")
+T11G3_NS = "dirchk-t11g3-eval"
 
 
 class GDetector:
     """T11g：连通块由原检测器给出（与 t11d.vis_detect 相同），位置由定位网络按块内概率加权读盘心，再做 T11g 的距离校准。"""
 
-    def __init__(self, pnet, gnet, appearance, cal_g):
-        self.pnet, self.gnet, self.appearance, self.cal_g = pnet, gnet, appearance, cal_g
+    def __init__(self, pnet, gnet, appearance, cal_g, decode=TG.raw_G):
+        self.pnet, self.gnet, self.appearance, self.cal_g, self.decode = pnet, gnet, appearance, cal_g, decode
         self.prev = None
 
     def frame(self, agent, heading, positions, pillars):
@@ -81,11 +83,11 @@ class GDetector:
         ob, og = np.array(self.pnet(x))[0], np.array(self.gnet(x))[0]
         c, s = math.cos(heading), math.sin(heading)
         return np.array([(a_map[0] + d[0] * c - d[1] * s, a_map[1] + d[0] * s + d[1] * c)
-                         for d, _ in TG.apply_calib(TG.raw_G(ob, og), self.cal_g)]).reshape(-1, 2)
+                         for d, _ in TG.apply_calib(self.decode(ob, og), self.cal_g)]).reshape(-1, 2)
 
 
-def fit_sigma_g(pnet, gnet, cal_g, cal):
-    """同 t11c2b.fit_sigma，解码换成 T11g 的盘心回归。"""
+def fit_sigma_g(pnet, gnet, cal_g, cal, decode=TG.raw_G):
+    """同 t11c2b.fit_sigma，解码换成 T11g 的盘心回归（decode：TG.raw_G 加权平均，或 TG3.raw_Gc 投票聚类）。"""
     fr, ag, ps, vs = cal
     rs, es = [], []
     for kind in t11c1c.CAL_KINDS:
@@ -95,7 +97,7 @@ def fit_sigma_g(pnet, gnet, cal_g, cal):
             ok = [j for j in range(6) if vs[k, j] >= t11c1.MIN_VIS and dist[j] <= 7.5]
             if not ok:
                 continue
-            for d, _ in TG.apply_calib(TG.raw_G(ob[k], og[k]), cal_g):
+            for d, _ in TG.apply_calib(decode(ob[k], og[k]), cal_g):
                 j = min(ok, key=lambda j: math.hypot(d[0] - ego[j, 0], d[1] - ego[j, 1]))
                 e = math.hypot(d[0] - ego[j, 0], d[1] - ego[j, 1])
                 if e <= t11c1c.PAIR_MAX:
@@ -136,10 +138,10 @@ def sharpen(z, tm, mode, rng):
     return out
 
 
-def setup_episode(i):
-    """同 t10.setup_episode，只换命名空间与起终点随机数。"""
-    ep = W.generate_episode(EVAL_NS, i, 6)
-    rng = np.random.default_rng([20261123, i])
+def setup_episode(i, ns=EVAL_NS, seed0=20261123):
+    """同 t10.setup_episode，只换命名空间与起终点随机数（T11g-3 回路：dirchk-t11g3-eval、[20261124, i]）。"""
+    ep = W.generate_episode(ns, i, 6)
+    rng = np.random.default_rng([seed0, i])
     pil = ep.pillars
     while True:
         s = rng.uniform(1, 9, 2); g = rng.uniform(1, 9, 2)
@@ -388,7 +390,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
         sig_c, sig_s = np.array([0.0, 1.0]), np.array([W.SIGMA, W.SIGMA])
     gmode = "_g" in arm
     if gmode:
-        sig_c, sig_s = g[2]                                  # g = (gnet, T11g 距离校准, σ(r) 表)
+        gcl = "_gc" in arm                                   # g = {"net", "cal", "sig": {"mean", "cluster"}}
+        sig_c, sig_s = g["sig"]["cluster" if gcl else "mean"]
         if "_sig" in arm:                                    # T11g-3 诊断：σ(r) 整体放大，如 full_g_sig2
             sig_s = np.asarray(sig_s) * float(arm.split("_sig")[1].split("_")[0])
     pose_var = [0.0]
@@ -408,7 +411,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             det = VelDetector(pnet, vnet, shift, calib)
     else:
         tracker = t11c2b.ManagedTracker(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["vism"])
-        det = GDetector(pnet, g[0], shift, g[1]) if gmode else t11c2.VisualDetector(pnet, shift, calib)
+        det = (GDetector(pnet, g["net"], shift, g["cal"], TG3.raw_Gc if gcl else TG.raw_G) if gmode
+               else t11c2.VisualDetector(pnet, shift, calib))
     field, field_key = None, None
     ego_disp = np.zeros(2)
     for t in range(t10.MAX_STEPS):
@@ -567,7 +571,8 @@ def main() -> int:
     ap.add_argument("--vdir", default="t11e1b", help="速度读出的目录（T5 下），取其 ckpt 与 results.json")
     ap.add_argument("--gdir", default=None, help="盘心回归定位的目录（T5 下，T11g），带 _g 的臂用")
     ap.add_argument("--v4dir", default=None, help="4 帧速度读出的目录（T5 下，T11e-1e），带 _v4 的臂用")
-    ap.add_argument("--episodes-from", choices=("t11e", "t11d2"), default="t11e",
+    ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
+    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3"), default="t11e",
                     help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
     ap.add_argument("--diagnostic-allow-unpassed-readout", action="store_true",
                     help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
@@ -594,7 +599,8 @@ def main() -> int:
         raise RuntimeError("定位上限臂只在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
     if args.diagnostic_allow_unpassed_readout and args.episodes_from != "t11d2":
         raise RuntimeError("读出没过判据时只能在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
-    setup = setup_episode if args.episodes_from == "t11e" else t11d2.setup_episode
+    setup = {"t11e": setup_episode, "t11d2": t11d2.setup_episode,
+             "t11g3": lambda i: setup_episode(i, T11G3_NS, 20261124)}[args.episodes_from]
     episodes = [setup(i) for i in range(args.episodes)]
     train_eps = [W.generate_episode("dirchk-t10-train", i, 6) for i in range(max(40, args.n_train_self))]
     fr, _, ag, ps, vs = t11c1b.build(t11c1c.CAL_NS, args.n_cal, t5.EVAL_STRIDE, 3, list(t11c1c.CAL_KINDS), 8)
@@ -616,7 +622,13 @@ def main() -> int:
     g_runs = json.loads((HERE.parent / "T5" / args.gdir / "results.json").read_text()) if has_g else None
     if has_g and not g_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
         raise RuntimeError(f"{args.gdir} 没有判为成立，按细化不跑 T11g-2")
-    ns = EVAL_NS if args.episodes_from == "t11e" else t11d2.EVAL_NS
+    has_gc = any("_gc" in a for a in arms)
+    gc_runs = json.loads((HERE.parent / "T5" / args.gcdir / "results.json").read_text()) if has_gc else None
+    if has_gc and not gc_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError(f"{args.gcdir} 没有判为成立，按细化不跑 T11g-3 回路")
+    if has_gc and any(r["gdir"] != args.gdir for r in gc_runs["runs"]):
+        raise RuntimeError(f"{args.gcdir} 用的定位网络不是 {args.gdir}")
+    ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS}[args.episodes_from]
     log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
     t11d2_ref = {r["seed"]: r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"]}
@@ -660,7 +672,10 @@ def main() -> int:
                 raise RuntimeError(f"{args.gdir} 的连通块检测器不是 detb-s{seed}")
             gnet = TG.load_gnet(seed, ck, gck)
             gsc, gss, gn = fit_sigma_g(pnet, gnet, grow["calibration"]["G"], (fr, ag, ps, vs))
-            gpack = (gnet, grow["calibration"]["G"], (gsc, gss))
+            gpack = {"net": gnet, "cal": grow["calibration"]["G"], "sig": {"mean": (gsc, gss)}}
+            if has_gc:
+                csc, css, cn = fit_sigma_g(pnet, gnet, grow["calibration"]["G"], (fr, ag, ps, vs), TG3.raw_Gc)
+                gpack["sig"]["cluster"] = (csc, css)
         v4 = None
         if v4_runs:
             vrow4 = next(r for r in v4_runs["runs"] if r["seed"] == seed)
@@ -680,6 +695,9 @@ def main() -> int:
         if gpack:
             row |= {"gdir": args.gdir, "gnet_sha256": grow["gnet_sha256"],
                     "sigma_g_table": {"centers": gsc.tolist(), "sigma": gss.tolist(), "n_pairs": gn}}
+            if has_gc:
+                row |= {"gcdir": args.gcdir, "decode_gc": {"cluster_r": TG3.CLUSTER_R, "cluster_min": TG3.CLUSTER_MIN},
+                        "sigma_gc_table": {"centers": csc.tolist(), "sigma": css.tolist(), "n_pairs": cn}}
         if v4:
             row |= {"v4dir": args.v4dir, "mode4": mode4, "vnet4_sha256": vrow4["vnet_sha256"], "sigma_v4_table": sg4}
         log(f"[s{seed}] 模型、σ(r)、σ_v(r) 就绪；{time.time() - ts:.0f}s")
@@ -743,7 +761,8 @@ def main() -> int:
                  ("struct90m", "full_v"), ("full_v4", "full"), ("full_v4", "full_v"), ("full_v4", "full_v4_prior"),
                  ("full_v4_shift", "full_v4"), ("struct90m", "full_v4"), ("full_p50", "full"), ("full_pstruct", "full"),
                  ("full_detstruct", "full"), ("full_detstruct", "full_pstruct"), ("full_g", "full"), ("full_g", "full_g_prior"),
-                 ("full_g_shift", "full_g"), ("struct90m", "full_g")):
+                 ("full_g_shift", "full_g"), ("struct90m", "full_g"), ("full_gc", "full"), ("full_gc", "full_g"),
+                 ("full_gc", "full_gc_prior"), ("full_gc_shift", "full_gc"), ("struct90m", "full_gc")):
         if a in arms and b in arms:
             w, l = paired(rows, a, b)
             summary["paired"][f"{a} vs {b}"] = {"diff": s(a) - s(b), "wins": w, "losses": l}
@@ -768,18 +787,21 @@ def main() -> int:
         log(f"[T11f 读法] G_p = {lb['G_p']:+.3f}（配对 {w} 比 {l}），G_p50 = {lb['G_p50']:+.3f}，G_d = {lb['G_d']:+.3f}；3 米内速度误差 "
             + "，".join(f"{a} {v:.3f}" for a, v in lb["vel_err"].items()) + f" → {lb['reading']}")
         summary["loc_bound"] = lb
-    if all(a in arms for a in ("full", "full_g", "full_g_shift")):
-        w, l = paired(rows, "full_g", "full")
-        gv = {"full_g": s("full_g"), "full": s("full"), "full_g_shift": s("full_g_shift"), "gain": s("full_g") - s("full"),
-              "paired": [w, l], "ratio_shift": s("full_g_shift") / max(s("full_g"), 1e-9),
-              "vel_err_ratio": ve("full_g") / max(ve("full"), 1e-9)}
+    for gm, tag in (("full_g", "T11g-2"), ("full_gc", "T11g-3 回路")):
+        gsh = gm + "_shift"
+        if not all(a in arms for a in ("full", gm, gsh)):
+            continue
+        w, l = paired(rows, gm, "full")
+        gv = {"main": gm, gm: s(gm), "full": s("full"), gsh: s(gsh), "gain": s(gm) - s("full"),
+              "paired": [w, l], "ratio_shift": s(gsh) / max(s(gm), 1e-9),
+              "vel_err_ratio": ve(gm) / max(ve("full"), 1e-9)}
         if "struct90m" in arms:
-            gv["ratio_struct"] = s("full_g") / max(s("struct90m"), 1e-9)
+            gv["ratio_struct"] = s(gm) / max(s("struct90m"), 1e-9)
         gv["pass"] = bool(gv["gain"] >= 0.05 and w >= 2 * l and gv["ratio_shift"] >= 0.95 and gv["vel_err_ratio"] <= 0.75)
-        log(f"[T11g-2 判定] full_g − full = {gv['gain']:+.3f}（配对 {w} 比 {l}）；full_g_shift / full_g = {gv['ratio_shift']:.3f}；"
-            f"速度误差比 {gv['vel_err_ratio']:.3f}" + (f"；full_g / struct90m = {gv['ratio_struct']:.3f}" if "ratio_struct" in gv else "")
+        log(f"[{tag} 判定] {gm} − full = {gv['gain']:+.3f}（配对 {w} 比 {l}）；{gsh} / {gm} = {gv['ratio_shift']:.3f}；"
+            f"速度误差比 {gv['vel_err_ratio']:.3f}" + (f"；{gm} / struct90m = {gv['ratio_struct']:.3f}" if "ratio_struct" in gv else "")
             + f" → {'成立' if gv['pass'] else '不成立'}")
-        summary["t11g2_verdict"] = gv
+        summary["t11g2_verdict" if gm == "full_g" else "t11g3_verdict"] = gv
     sh = main_v + "_shift"
     if all(a in arms for a in ("full", main_v, sh)):
         w, l = paired(rows, main_v, "full")
