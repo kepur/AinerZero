@@ -62,6 +62,7 @@ PMODE = {"full_p50": "p50", "full_pstruct": "pstruct", "full_detstruct": "detstr
 CF_ARMS = ("full", "full_v", "full_v4", "full_pstruct", "full_detstruct", "full_g", "full_gc")
 T11G3_NS = "dirchk-t11g3-eval"
 A3_NS = "dirchk-a3-eval"
+B_DEV_NS, B_FINAL_NS = "dirchk-b-dev", "dirchk-b-final"    # 放大计划阶段 B：dev 在冻结前测耗时与波动；final 只在冻结核对通过后生成
 
 
 class GDetector:
@@ -631,7 +632,8 @@ def main() -> int:
     ap.add_argument("--v4dir", default=None, help="4 帧速度读出的目录（T5 下，T11e-1e），带 _v4 的臂用")
     ap.add_argument("--pdir", default=None, help="视觉柱子检测的目录（T5 下，放大计划 A3），带 _vp 的臂用")
     ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
-    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3"), default="t11e",
+    ap.add_argument("--freeze", type=Path, default=None, help="阶段 B final：冻结记录，核对不一致就不跑")
+    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "b-dev", "b-final"), default="t11e",
                     help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
     ap.add_argument("--diagnostic-allow-unpassed-readout", action="store_true",
                     help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
@@ -660,7 +662,20 @@ def main() -> int:
         raise RuntimeError("读出没过判据时只能在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
     setup = {"t11e": setup_episode, "t11d2": t11d2.setup_episode,
              "t11g3": lambda i: setup_episode(i, T11G3_NS, 20261124),
-             "a3": lambda i: setup_episode(i, A3_NS, 20261125)}[args.episodes_from]
+             "a3": lambda i: setup_episode(i, A3_NS, 20261125),
+             "b-dev": lambda i: setup_episode(i, B_DEV_NS, 20261126),
+             "b-final": lambda i: setup_episode(i, B_FINAL_NS, 20261127)}[args.episodes_from]
+    if args.episodes_from == "b-final":                    # 登记段：先核对冻结，再生成 final 回合
+        if args.freeze is None:
+            raise RuntimeError("b-final 只能带 --freeze 跑")
+        sys.path.insert(0, str(HERE.parent / "B-I2R"))
+        import b_freeze
+        bad = b_freeze.check(args.freeze if args.freeze.is_absolute() else t10.ROOT / args.freeze)
+        if bad:
+            raise RuntimeError("冻结不一致：" + "；".join(bad))
+        log("[冻结] 一致")
+    if args.episodes_from in ("b-dev", "b-final") and args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError("阶段 B 不允许诊断开关")
     episodes = [setup(i) for i in range(args.episodes)]
     train_eps = [W.generate_episode("dirchk-t10-train", i, 6) for i in range(max(40, args.n_train_self))]
     fr, _, ag, ps, vs = t11c1b.build(t11c1c.CAL_NS, args.n_cal, t5.EVAL_STRIDE, 3, list(t11c1c.CAL_KINDS), 8)
@@ -694,7 +709,7 @@ def main() -> int:
     p_runs = json.loads((HERE.parent / "T5" / args.pdir / "results.json").read_text()) if has_vp else None
     if has_vp and not p_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
         raise RuntimeError(f"{args.pdir} 没有判为成立，按细化不跑 A3 回路")
-    ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS}[args.episodes_from]
+    ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS, "b-dev": B_DEV_NS, "b-final": B_FINAL_NS}[args.episodes_from]
     log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
     t11d2_ref = {r["seed"]: r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"]}
@@ -796,7 +811,11 @@ def main() -> int:
             ta = time.time()
             t10.SAFE = SAFE_MAIN
             try:
-                if arm == "struct90m":
+                if arm == "oracle":                        # 完美假臂：真值未来位置、真位姿、已知地图（T10 的 oracle）
+                    res = [(o["outcome"], {"near": 0, "trk": [], "cf": []}, None)
+                           for o in (t10.run_episode("oracle", ep, s, g, m_self, np.random.default_rng([seed, i, 14]))
+                                     for i, (ep, s, g) in enumerate(episodes))]
+                elif arm == "struct90m":
                     cfm = {"learned": m_sim, "prior": Mo.bounce}
                     res = [run_struct(ep, s, g, m_sim, np.random.default_rng([seed, i, 12]), cfm)
                            for i, (ep, s, g) in enumerate(episodes)]
@@ -827,7 +846,7 @@ def main() -> int:
             if "cf" in v:
                 ex += " | 反事实 10 步误差 " + "，".join(f"{k} {x['median']:.3f}（{x['n']}）" for k, x in v["cf"].items() if x["median"] is not None)
             log(f"[s{seed} {arm}] 成功 {v['success']:.2f} 撞上 {v['collision']:.2f} 超时 {v['timeout']:.2f} | 近处速度误差 "
-                f"{v['near_vel_err_median']:.3f}{ex} ({v['sec']}s)")
+                f"{'—' if v['near_vel_err_median'] is None else format(v['near_vel_err_median'], '.3f')}{ex} ({v['sec']}s)")
         rows.append(row)
         (out / "results.json").write_text(json.dumps({"runs": rows, "args": {k: str(v) for k, v in vars(args).items()}},
                                                      ensure_ascii=False, indent=1))
