@@ -709,6 +709,11 @@ def main() -> int:
     p_runs = json.loads((HERE.parent / "T5" / args.pdir / "results.json").read_text()) if has_vp else None
     if has_vp and not p_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
         raise RuntimeError(f"{args.pdir} 没有判为成立，按细化不跑 A3 回路")
+    if has_vp and p_runs["runs"][0].get("decode", {}).get("fallback"):   # A3-b：解码参数记在结果里，全部种子相同
+        dec = p_runs["runs"][0]["decode"]
+        if any(r["decode"] != dec for r in p_runs["runs"]):
+            raise RuntimeError(f"{args.pdir} 各种子的柱子解码参数不同")
+        A3.PIL_THR, A3.PCL_R, A3.PCL_MIN, A3.FALLBACK = dec["thr"], dec["cluster_r"], dec["cluster_min"], dec["fallback"]
     ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS, "b-dev": B_DEV_NS, "b-final": B_FINAL_NS}[args.episodes_from]
     log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
@@ -759,7 +764,7 @@ def main() -> int:
                 gpack["sig"]["cluster"] = (csc, css)
             if has_vp:
                 prow = next(r for r in p_runs["runs"] if r["seed"] == seed)
-                pck = HERE.parent / "T5" / args.pdir / "ckpt" / f"detp-s{seed}.safetensors"
+                pck = HERE.parent / "T5" / prow.get("ckpt_dir", args.pdir) / "ckpt" / f"detp-s{seed}.safetensors"
                 if hashlib.sha256(pck.read_bytes()).hexdigest() != prow["pnet_sha256"]:
                     raise RuntimeError(f"detp-s{seed} 与 {args.pdir} 登记的哈希不一致")
                 if prow["gnet_sha256"] != grow["gnet_sha256"]:

@@ -41,6 +41,7 @@ G_DIR = "t11g-b"
 HEAD = 10
 PIL_THR = 0.5
 PCL_R, PCL_MIN = 0.5, 2
+FALLBACK = "keep"          # 全都太小时：keep 留权重最大的一簇（A3 的做法）；drop 整块丢掉（A3-b 的候选）
 LR_S = B_S = R_S = 0.05
 WARMUP = 1000
 SIG_BIN, SIG_MIN_PAIRS, SIG_FLOOR = 1.0, 20, 0.05
@@ -200,7 +201,9 @@ def raw_P(o):
                     break
             else:
                 clusters.append((v[i].copy(), [i]))
-        keep = [c for c in clusters if len(c[1]) >= PCL_MIN] or [max(clusters, key=lambda c: w[c[1]].sum())]
+        keep = [c for c in clusters if len(c[1]) >= PCL_MIN]
+        if not keep and FALLBACK == "keep":
+            keep = [max(clusters, key=lambda c: w[c[1]].sum())]
         for cen, idx in keep:
             out.append((cen.copy(), float((w[idx] * rad[idx]).sum() / w[idx].sum()), len(idx)))
     return out
