@@ -3,6 +3,7 @@
 速度读出来自 T11e-1b（T5/t11e1b/ckpt/detv-s{seed}，可用 --vdir 换），σ_v(r) 用它在校准集上的拟合，再加里程计噪声 (0.02 / 0.1)²。
 跟踪器同 T11c-2b 的轨迹管理，另加：有读数的检测用 4 维观测（位置 + 速度）更新；新轨迹有读数时初始速度取读出值加扰动。
 相邻两帧朝向变化超过 0.3、或第一帧，不用读数。
+带 _v4 的臂（T11e-1e，--v4dir）：t−3…t 四帧朝向都不变时用 4 帧读出，否则（或 4 帧读出说 t−3 帧看不到时）按上面退回两帧读出。
 臂：struct90m（参照）、full（T11d-2 做法）、full_v（主臂）、full_v_shift、full_v_prior、full_prior；SAFE 都是 0.85。
 另报回路内反事实预测误差：同一跟踪状态下分别用学到的模型和手写规则预测 10 步，按该盘这 10 步里有没有盘盘碰撞分开。
 开跑时先在 T11d-2 的前 20 个回合上用本文件抄写的 full 循环复现 T11d-2（种子 0），不一致就停。
@@ -40,6 +41,7 @@ import t11c2b  # noqa: E402
 import t11d  # noqa: E402
 import t11d2  # noqa: E402
 import t11e1 as E  # noqa: E402
+import t11e1e as E4  # noqa: E402  （导入时经 t11e1b 把 E 的一步缩放设成 0.02 / 0.01；main 仍按登记的 scales 逐种子设）
 from ainerzero.v9.experiments.s4.assign import hungarian  # noqa: E402
 
 ARMS = ("struct90m", "full", "full_v", "full_v_shift", "full_v_prior", "full_prior")
@@ -93,6 +95,51 @@ class VelDetector:
             rr.append(float(math.hypot(*p)))
             ro = E.readout(o7, comp, w) if use_v else None
             zv.append(None if ro is None else E.velocity_from(p, heading, h_prev, ro[0], ro[1], ego_disp))
+        return np.array(z).reshape(-1, 2), zv, rr
+
+
+class VelDetector4(VelDetector):
+    """位置同 VelDetector（逐位相同）；速度：t−3…t 四帧朝向都与当前相差 ≤ MAX_DH 时用 4 帧读出，
+    否则、或 4 帧读出没有读数时，相邻两帧朝向不变就退回 T11e-1b 两帧读出。self.src 记每个检测的来源。"""
+
+    def __init__(self, pnet, vnet, vnet4, mode4, appearance, calib):
+        super().__init__(pnet, vnet, appearance, calib)
+        self.vnet4, self.mode4 = vnet4, mode4
+        self.hist, self.src = [], []
+
+    def __call__(self, a_cam, a_map, heading, positions, pillars, ego_disp):
+        import mlx.core as mx
+        cur = self.frame(a_cam, heading, positions, pillars)
+        self.hist = (self.hist + [(cur, heading, np.asarray(ego_disp, float))])[-E4.NF:]
+        first = len(self.hist) == 1
+        prev, h_prev = (cur, heading) if first else self.hist[-2][:2]
+        x = mx.array(t5.to_patches(np.stack([prev, cur])[None]))
+        o4 = np.array(self.pnet(x))[0]
+        use4 = len(self.hist) == E4.NF and all(abs(E.wrap(heading - h)) <= MAX_DH for _, h, _ in self.hist[:-1])
+        use2 = not first and abs(E.wrap(heading - h_prev)) <= MAX_DH
+        o10 = np.array(self.vnet4(mx.array(E4.to_patches4(np.stack([f for f, _, _ in self.hist])[None]))))[0] if use4 else None
+        o7 = np.array(self.vnet(x))[0] if use2 else None
+        h3 = self.hist[0][1]
+        ego3 = sum(e for _, _, e in self.hist[1:]) if use4 else None
+        z, zv, rr, self.src = [], [], [], []
+        c, s = math.cos(heading), math.sin(heading)
+        for p, comp, w in E.decode_with_comps(o4, self.centers, self.offs):
+            z.append((a_map[0] + p[0] * c - p[1] * s, a_map[1] + p[0] * s + p[1] * c))
+            rr.append(float(math.hypot(*p)))
+            v, src = None, None
+            if use4:
+                if self.mode4 == "v3":
+                    ro = E4.readout_ch(o10, comp, w, 7, 8, 9, E4.DR3, E4.DB3)
+                    v = None if ro is None else E4.velocity_k(p, heading, h3, ro[0], ro[1], ego3, 3)
+                else:
+                    ro = E4.readout_ch(o10, comp, w, 4, 5, 6, E.DR_SCALE, E.DB_SCALE)
+                    v = None if ro is None else E4.velocity_k(p, heading, h_prev, ro[0], ro[1], ego_disp, 1)
+                src = None if v is None else "v4"
+            if v is None and use2:
+                ro = E.readout(o7, comp, w)
+                v = None if ro is None else E.velocity_from(p, heading, h_prev, ro[0], ro[1], ego_disp)
+                src = None if v is None else "v2"
+            zv.append(v); self.src.append(src)
         return np.array(z).reshape(-1, 2), zv, rr
 
 
@@ -237,10 +284,13 @@ def run_struct(ep, start, goal, model, rng, cf_models):
     return "timeout", rec, None
 
 
-def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sigv_table, cf_models):
-    """照抄 t11d.run_full；带 _v 的臂换成 VelDetector + ManagedTrackerV。"""
+def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sigv_table, cf_models, v4=None):
+    """照抄 t11d.run_full；带 _v 的臂换成 VelDetector + ManagedTrackerV；带 _v4 的臂换成 VelDetector4
+    （v4 = (vnet4, mode4, σ_v4 表)）。"""
     vel = "_v" in arm
-    rec = {"near": 0, "trk": [], "cf": [], "pose_err": [], "n_det": 0, "n_vel": 0, "vel_read_err": []}
+    use4 = "_v4" in arm
+    rec = {"near": 0, "trk": [], "cf": [], "pose_err": [], "n_det": 0, "n_vel": 0, "vel_read_err": [],
+           "n_vel4": 0, "vel_read_err4": []}
     true_pil = ep.pillars
     a_true = start.copy()
     a_est, P = start.copy(), 0.0
@@ -252,9 +302,16 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     shift = t5.SHIFT_ALL if arm.endswith("_shift") else None
     if vel:
         tracker = ManagedTrackerV(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["vism"])
-        det = VelDetector(pnet, vnet, shift, calib)
         vc, vs = sigv_table
         sigv_fn = lambda r: float(math.sqrt(np.interp(r, vc, vs) ** 2 + (t11a.MOTION_SIGMA / W.DT) ** 2))  # noqa: E731
+        if use4:
+            vnet4, mode4, (vc4, vs4) = v4
+            det = VelDetector4(pnet, vnet, vnet4, mode4, shift, calib)
+            k4 = 3 if mode4 == "v3" else 1                     # 3 步位移的里程计噪声：σ·√3 /(3·DT)
+            sigv4_fn = lambda r: float(math.sqrt(np.interp(r, vc4, vs4) ** 2  # noqa: E731
+                                                 + (t11a.MOTION_SIGMA * math.sqrt(k4) / (k4 * W.DT)) ** 2))
+        else:
+            det = VelDetector(pnet, vnet, shift, calib)
     else:
         tracker = t11c2b.ManagedTracker(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["vism"])
         det = t11c2.VisualDetector(pnet, shift, calib)
@@ -281,15 +338,20 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
         pose_var[0] = P
         if vel:
             z, zv, rr = det(a_true, a_est, heading, truth, true_pil, ego_disp)
-            sv = [sigv_fn(r) for r in rr]
+            src = det.src if use4 else [None if v is None else "v2" for v in zv]
+            sv = [sigv4_fn(r) if sr == "v4" else sigv_fn(r) for r, sr in zip(rr, src)]
             rec["n_det"] += len(z); rec["n_vel"] += sum(v is not None for v in zv)
+            rec["n_vel4"] += sum(sr == "v4" for sr in src)
             tm = truth - a_true + a_est
-            for q, v in zip(z, zv):
+            for q, v, sr in zip(z, zv, src):
                 if v is None:
                     continue
                 d = np.linalg.norm(tm - q, axis=-1); j = int(np.argmin(d))
                 if d[j] <= t11c2.COVER_D and np.linalg.norm(truth[j] - a_true) <= t11c2.COVER_R:
-                    rec["vel_read_err"].append(float(np.linalg.norm(v - ep.steps[t].velocities[j])))
+                    e_ = float(np.linalg.norm(v - ep.steps[t].velocities[j]))
+                    rec["vel_read_err"].append(e_)
+                    if sr == "v4":
+                        rec["vel_read_err4"].append(e_)
             tracker.step(z, a_est, heading, zv, sv)
         else:
             z = t11d.vis_detect(det, a_true, a_est, heading, truth, true_pil)
@@ -342,6 +404,10 @@ def summarize(res, sec):
     if nd:
         v["vel_read_frac"] = sum(r[1]["n_vel"] for r in res) / max(nd, 1)
         v["vel_read_err_median"] = med([x for r in res for x in r[1]["vel_read_err"]])
+        n4 = sum(r[1].get("n_vel4", 0) for r in res)
+        if n4:
+            v["vel4_read_frac"] = n4 / nd
+            v["vel4_read_err_median"] = med([x for r in res for x in r[1]["vel_read_err4"]])
     cf = [x for r in res for x in r[1]["cf"]]
     if cf:
         v["cf"] = {}
@@ -372,6 +438,7 @@ def main() -> int:
     ap.add_argument("--n-cal", type=int, default=t5.N_EVAL)
     ap.add_argument("--skip-repro", action="store_true")
     ap.add_argument("--vdir", default="t11e1b", help="速度读出的目录（T5 下），取其 ckpt 与 results.json")
+    ap.add_argument("--v4dir", default=None, help="4 帧速度读出的目录（T5 下，T11e-1e），带 _v4 的臂用")
     ap.add_argument("--episodes-from", choices=("t11e", "t11d2"), default="t11e",
                     help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
     ap.add_argument("--diagnostic-allow-unpassed-readout", action="store_true",
@@ -403,8 +470,15 @@ def main() -> int:
     fr, _, ag, ps, vs = t11c1b.build(t11c1c.CAL_NS, args.n_cal, t5.EVAL_STRIDE, 3, list(t11c1c.CAL_KINDS), 8)
     cal_runs = json.loads((HERE.parent / "T5" / "t11c1c" / "results.json").read_text())["runs"]
     v_runs = json.loads((HERE.parent / "T5" / args.vdir / "results.json").read_text())
-    if not v_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
-        raise RuntimeError(f"{args.vdir} 没有判为成立，按细化不跑 T11e-2")
+    has4 = any("_v4" in a for a in arms)
+    if has4 and not args.v4dir:
+        raise RuntimeError("带 _v4 的臂要给 --v4dir")
+    v4_runs = json.loads((HERE.parent / "T5" / args.v4dir / "results.json").read_text()) if args.v4dir else None
+    main_v = "full_v4" if has4 else "full_v"
+    gate_dir, gate_runs = (args.v4dir, v4_runs) if has4 else (args.vdir, v_runs)
+    if not gate_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError(f"{gate_dir} 没有判为成立，按细化不跑 T11e-2")
+    mode4 = (v4_runs.get("verdict", {}).get("adopted") or "v3") if v4_runs else None
     ns = EVAL_NS if args.episodes_from == "t11e" else t11d2.EVAL_NS
     log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
@@ -439,10 +513,24 @@ def main() -> int:
         if hashlib.sha256(vck.read_bytes()).hexdigest() != vrow["vnet_sha256"]:
             raise RuntimeError(f"detv-s{seed} 与 {args.vdir} 登记的哈希不一致")
         sv_table = (np.array(vrow["sigma_v"]["centers"]), np.array(vrow["sigma_v"]["sigma"]))
+        v4 = None
+        if v4_runs:
+            vrow4 = next(r for r in v4_runs["runs"] if r["seed"] == seed)
+            ck4 = HERE.parent / "T5" / args.v4dir / "ckpt" / f"detv4-s{seed}.safetensors"
+            if hashlib.sha256(ck4.read_bytes()).hexdigest() != vrow4["vnet_sha256"]:
+                raise RuntimeError(f"detv4-s{seed} 与 {args.v4dir} 登记的哈希不一致")
+            if vrow4["vnet1b_sha256"] != vrow["vnet_sha256"]:
+                raise RuntimeError(f"{args.v4dir} 的起点不是 {args.vdir} 的 detv-s{seed}")
+            if vrow4["scales"]["dr"] != sc_["dr"] or vrow4["scales"]["db"] != sc_["db"]:
+                raise RuntimeError("4 帧读出的一步缩放与两帧读出不一致")
+            sg4 = vrow4["sigma_v"][mode4]
+            v4 = (E4.load_vnet4(seed, ck, ck4), mode4, (np.array(sg4["centers"]), np.array(sg4["sigma"])))
         row = {"seed": seed, "detector_sha256": hashlib.sha256(ck.read_bytes()).hexdigest(), "vnet_sha256": vrow["vnet_sha256"],
                "vdir": args.vdir, "scales": sc_,
                "sigma_table": {"centers": sc.tolist(), "sigma": ss.tolist(), "n_pairs": n_pairs},
                "sigma_v_table": vrow["sigma_v"]}
+        if v4:
+            row |= {"v4dir": args.v4dir, "mode4": mode4, "vnet4_sha256": vrow4["vnet_sha256"], "sigma_v4_table": sg4}
         log(f"[s{seed}] 模型、σ(r)、σ_v(r) 就绪；{time.time() - ts:.0f}s")
         if seed == 0 and not args.skip_repro:
             ref = next(r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"] if r["seed"] == 0)
@@ -468,9 +556,9 @@ def main() -> int:
                            for i, (ep, s, g) in enumerate(episodes)]
                 else:
                     model = Mo.bounce if arm.endswith("_prior") else m_self
-                    cfm = {"learned": m_self, "prior": Mo.bounce} if arm in ("full", "full_v") else None
+                    cfm = {"learned": m_self, "prior": Mo.bounce} if arm in ("full", "full_v", "full_v4") else None
                     res = [run_full(arm, ep, s, g, model, pnet, vnet, np.random.default_rng([seed, i, 13]), calib, (sc, ss),
-                                    sv_table, cfm) for i, (ep, s, g) in enumerate(episodes)]
+                                    sv_table, cfm, v4) for i, (ep, s, g) in enumerate(episodes)]
             finally:
                 t10.SAFE = safe0
             v = summarize(res, time.time() - ta)
@@ -481,6 +569,8 @@ def main() -> int:
             ex = ""
             if "vel_read_frac" in v:
                 ex = f" 有速度读数 {v['vel_read_frac']:.2f}（读数误差 {v['vel_read_err_median']}）"
+                if "vel4_read_frac" in v:
+                    ex += f"，其中 4 帧 {v['vel4_read_frac']:.2f}（读数误差 {v['vel4_read_err_median']}）"
             if "cf" in v:
                 ex += " | 反事实 10 步误差 " + "，".join(f"{k} {x['median']:.3f}（{x['n']}）" for k, x in v["cf"].items() if x["median"] is not None)
             log(f"[s{seed} {arm}] 成功 {v['success']:.2f} 撞上 {v['collision']:.2f} 超时 {v['timeout']:.2f} | 近处速度误差 "
@@ -492,19 +582,28 @@ def main() -> int:
     ve = lambda a: float(np.mean([r[a]["near_vel_err_median"] for r in rows]))  # noqa: E731
     summary = {"mean_success": {a: s(a) for a in arms}, "paired": {}}
     for a, b in (("full_v", "full"), ("full_v", "full_v_prior"), ("full", "full_prior"), ("full_v_shift", "full_v"),
-                 ("struct90m", "full_v")):
+                 ("struct90m", "full_v"), ("full_v4", "full"), ("full_v4", "full_v"), ("full_v4", "full_v4_prior"),
+                 ("full_v4_shift", "full_v4"), ("struct90m", "full_v4")):
         if a in arms and b in arms:
             w, l = paired(rows, a, b)
             summary["paired"][f"{a} vs {b}"] = {"diff": s(a) - s(b), "wins": w, "losses": l}
             log(f"[对比] {a} − {b} = {s(a) - s(b):+.3f}（配对 {w} 比 {l}）")
-    if all(a in arms for a in ("full", "full_v", "full_v_shift")):
-        w, l = paired(rows, "full_v", "full")
-        verdict = {"full_v": s("full_v"), "full": s("full"), "full_v_shift": s("full_v_shift"),
-                   "gain": s("full_v") - s("full"), "paired": [w, l], "ratio_shift": s("full_v_shift") / max(s("full_v"), 1e-9),
-                   "vel_err_ratio": ve("full_v") / max(ve("full"), 1e-9)}
+    if args.episodes_from == "t11d2" and all(a in arms for a in ("full", "full_v4")):
+        w, l = paired(rows, "full_v4", "full")
+        diag = {"gain": s("full_v4") - s("full"), "paired": [w, l], "vel_err_full_v4": ve("full_v4"), "vel_err_full": ve("full")}
+        diag["pass"] = bool(diag["gain"] >= 0.05 and diag["vel_err_full_v4"] < diag["vel_err_full"])
+        log(f"[回路诊断判读] full_v4 − full = {diag['gain']:+.3f}（配对 {w} 比 {l}）；3 米内速度误差 {diag['vel_err_full_v4']:.3f} 对 "
+            f"{diag['vel_err_full']:.3f} → {'满足，可跑 T11e-2' if diag['pass'] else '不满足'}")
+        summary["loop_diag"] = diag
+    sh = main_v + "_shift"
+    if all(a in arms for a in ("full", main_v, sh)):
+        w, l = paired(rows, main_v, "full")
+        verdict = {"main": main_v, main_v: s(main_v), "full": s("full"), sh: s(sh),
+                   "gain": s(main_v) - s("full"), "paired": [w, l], "ratio_shift": s(sh) / max(s(main_v), 1e-9),
+                   "vel_err_ratio": ve(main_v) / max(ve("full"), 1e-9)}
         verdict["pass"] = bool(verdict["gain"] >= 0.05 and w >= 2 * l and verdict["ratio_shift"] >= 0.95
                                and verdict["vel_err_ratio"] <= 0.7)
-        log(f"[判定] full_v − full = {verdict['gain']:+.3f}（配对 {w} 比 {l}）；full_v_shift / full_v = {verdict['ratio_shift']:.3f}；"
+        log(f"[判定] {main_v} − full = {verdict['gain']:+.3f}（配对 {w} 比 {l}）；{sh} / {main_v} = {verdict['ratio_shift']:.3f}；"
             f"速度误差比 {verdict['vel_err_ratio']:.3f} → {'成立' if verdict['pass'] else '不成立'}")
         summary["verdict"] = verdict
     (out / "results.json").write_text(json.dumps({"runs": rows, "summary": summary,
