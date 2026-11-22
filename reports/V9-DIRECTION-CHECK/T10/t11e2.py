@@ -383,7 +383,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     heading = math.atan2(goal[1] - start[1], goal[0] - start[0])
     est_map: list[list] = []
     sig_c, sig_s = sig_table
-    pmode = PMODE.get(arm)
+    tp = arm.endswith("_tp")                              # 放大计划 A2：每步把估计位姿换成真值位姿（诊断）
+    pmode = PMODE.get(arm[:-3] if tp else arm)
     if pmode == "p50":
         sig_s = np.maximum(W.SIGMA, 0.5 * np.asarray(sig_s))
     elif pmode in ("pstruct", "detstruct"):
@@ -417,6 +418,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     ego_disp = np.zeros(2)
     for t in range(t10.MAX_STEPS):
         truth = ep.steps[t].positions
+        if tp:
+            a_est, P = a_true.copy(), 0.0
         for k in t11a.visible_pillars(a_true, heading, true_pil):
             if rng.random() < W.P_MISS:
                 continue
