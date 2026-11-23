@@ -67,6 +67,10 @@ B_DEV_NS, B_FINAL_NS = "dirchk-b-dev", "dirchk-b-final"
 A3C_NS = "dirchk-a3c-eval"
 R1_NS = "dirchk-r1-eval"                                 # 修复 R1：拆 struct90m − full_gc 的诊断回合（BOARD「修复 R1 细化」）
 R2_NS = "dirchk-r2-eval"                                 # 修复 R2：到达容差的确认段（BOARD「修复 R2 细化」）
+R3_NS = "dirchk-r3-eval"                                 # 修复 R4：被挡检测的确认段（BOARD「修复 R4 细化」）
+# 修复 R4（被挡检测，只用已有的观测）：_bd{n}，先验 π = n / 1000。上一步走了 cmd 时，这一步的结构化柱子观测按自建地图合成一个位姿观测，
+# 比「走了」（均值 a_est，方差 P + R）和「被挡」（均值 a_est − cmd，方差 P − 0.02² + R）两个假设的似然，得后验 p0；
+# 再把两个假设按 p0 合成一个高斯（均值加权，方差含两均值之差），然后照常做位姿修正。
 DIAG_TOKENS = ("_tp", "_ms", "_km", "_r7", "_pl", "_nn", "_eq", "_bk", "_mp")   # 诊断记号，可叠加；去掉后才是定位上限臂（PMODE）的名字
 # 修复 R1-c：_pl 规划换成 struct90m 的 t10.plan（到达容差 0.4）；_nn 真实移动不加执行噪声；_eq 与 run_struct 对齐随机数流
 # （只许与 _tp、_km 同用：跳过位姿修正那段循环，它在真值位姿下不改变位姿只耗随机数；执行噪声另用一条随机数流；
@@ -478,6 +482,15 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     rec["pose_blk"] = []                                  # 修复 R3：同 pose_cal 的步，(位姿误差, 离上次被挡的步数；没被挡过记 -1)
     blk_t, blk_run, blk_max = -1, 0, 0                    # 修复 R3：上次被挡的步、连着被挡的步数、最长连续
     rec["first_blk"] = -1
+    mbd = re.search(r"_bd(\d+)", arm)                     # 修复 R4：被挡检测，先验 π = n / 1000
+    bd_pi = int(mbd.group(1)) / 1000 if mbd else None
+    if bd_pi is not None and not 0 < bd_pi < 1:
+        raise ValueError("_bd 的先验要在 (0, 1) 内")
+    if bd_pi is not None and bk:
+        raise ValueError("_bd 不与 _bk 同用")
+    rec["bd"] = []                                        # 修复 R4：每次检验 [真的被挡, p0, 关联的柱子数, |cmd|, |新息|, √S1, 对数似然比]
+    rec["n_move"] = 0
+    last_cmd, last_blk = None, False                      # 修复 R4：上一步的指令位移与（只作记录的）真的被挡
 
     def fin():                                            # 修复 R3：回合结束时的 [真实离目标, 估计离目标, 位姿误差, 被挡次数, 最长连续被挡]
         rec["end"] = [float(np.linalg.norm(a_true - goal)), float(np.linalg.norm(a_est - goal)),
@@ -495,8 +508,10 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     vpnf = "_vpnf" in arm                                 # 放大计划 A3-e
     vpn = "_vpn" in arm                                   # 放大计划 A3-d（_vpnf 也算）
     vpm = "_vpm" in arm or vpn                            # 放大计划 A3-c：视觉柱子加待定、细化、限距
-    if mp and (vp or kf):
-        raise ValueError("_mp 只用于结构化柱子观测")
+    if (mp or bd_pi is not None) and (vp or kf):
+        raise ValueError("_mp、_bd 只用于结构化柱子观测")
+    if bd_pi is not None and (tp or eq):
+        raise ValueError("_bd 不与 _tp、_eq 同用")
     if vp:
         spc, sps = g["sig_p"]
         spc, sps = np.asarray(spc, float), np.asarray(sps, float)
@@ -646,6 +661,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                 est_map[:] = [m for m in est_map if m[5] or m[7] < MISS_P]
             elif vpm:                                        # 待定太久没再看到就删
                 est_map[:] = [m for m in est_map if m[5] or t - m[6] <= DROP_P]
+        obs = []                                          # 修复 R4：先生成这一步的全部柱子观测（随机数的消耗顺序不变），再修正
         for k in (() if vp or eq else t11a.visible_pillars(a_true, heading, true_pil)):
             if s90:
                 d_ = np.array(true_pil[k][:2]) - a_true
@@ -654,7 +670,28 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             if rng.random() < W.P_MISS:
                 continue
             cx, cy, r = true_pil[k]
-            rel = np.array([cx, cy]) - a_true + rng.normal(0, t11a.OBS_SIGMA, 2)
+            obs.append((cx, cy, r, np.array([cx, cy]) - a_true + rng.normal(0, t11a.OBS_SIGMA, 2)))
+        if bd_pi is not None and last_cmd is not None and obs:   # 修复 R4：上一步走了，检验是不是被挡
+            ao, iv, n_a = np.zeros(2), 0.0, 0
+            for cx, cy, r, rel in obs:
+                guess = a_est + rel
+                j = min(range(len(est_map)), key=lambda i: np.hypot(*(np.array(est_map[i][:2]) - guess)), default=None)
+                if j is not None and np.hypot(*(np.array(est_map[j][:2]) - guess)) < t11a.ASSOC:
+                    rv = t11a.OBS_SIGMA ** 2 + est_map[j][3]
+                    ao += (np.array(est_map[j][:2]) - rel) / rv; iv += 1.0 / rv; n_a += 1
+            if iv > 0:
+                a_bar, Rb = ao / iv, 1.0 / iv
+                P0 = max(P - t11a.MOTION_SIGMA ** 2, 0.0)
+                S1, S0 = P + Rb, P0 + Rb
+                d1, d0 = float(np.sum((a_bar - a_est) ** 2)), float(np.sum((a_bar - (a_est - last_cmd)) ** 2))
+                llr = (-d0 / (2 * S0) - math.log(S0)) - (-d1 / (2 * S1) - math.log(S1))   # 对数似然比：被挡对走了（二维各向同性）
+                lo = math.log(bd_pi / (1 - bd_pi)) + llr
+                p0 = 1.0 / (1.0 + math.exp(-lo)) if lo > -700 else 0.0
+                c2 = float(np.sum(last_cmd ** 2))
+                a_est = a_est - p0 * last_cmd
+                P = (1 - p0) * P + p0 * P0 + p0 * (1 - p0) * c2 / 2   # 两个假设合成一个高斯，每轴方差
+                rec["bd"].append([bool(last_blk), p0, n_a, math.sqrt(c2), math.sqrt(d1), math.sqrt(S1), llr])
+        for cx, cy, r, rel in obs:
             guess = a_est + rel
             j = min(range(len(est_map)), key=lambda i: np.hypot(*(np.array(est_map[i][:2]) - guess)), default=None)
             if j is not None and np.hypot(*(np.array(est_map[j][:2]) - guess)) < t11a.ASSOC:
@@ -730,10 +767,13 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
         else:
             h, s = (t10.plan if pl else t11a.plan)(a_est, goal, field, pillars, pred)
         ego_disp = np.zeros(2)
+        last_cmd, last_blk = None, False
         if s > 0:
             heading = h
             cmd = np.array([math.cos(h), math.sin(h)]) * s
             ego_disp = cmd
+            rec["n_move"] += 1
+            last_cmd = cmd
             a_est = a_est + cmd
             if kf:
                 KX[:2] += cmd
@@ -744,6 +784,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                 a_true = new_true
             else:
                 rec["blocked"] += 1                          # 被真柱子挡住，真实位置没动，估计位置照走
+                last_blk = True                              # 修复 R4：只作记录，检验不用它
                 blk_run = blk_run + 1 if blk_t == t - 1 else 1
                 blk_max, blk_t = max(blk_max, blk_run), t
                 if rec["first_blk"] < 0:
@@ -819,6 +860,28 @@ def summarize(res, sec):
                                        "est_dist_median": float(np.median([e[1] for e in to])),
                                        "pose_err_median": float(np.median([e[2] for e in to])),
                                        "frac_est_within_04": float(np.mean([e[1] < REACH_HI for e in to]))}
+    if "n_move" in res[0][1]:                                # 修复 R4：每步被挡的先验要用的走动步数
+        v["moves_per_ep"] = float(np.mean([r[1]["n_move"] for r in res]))
+        v["blocked_per_move"] = sum(r[1]["blocked"] for r in res) / max(sum(r[1]["n_move"] for r in res), 1)
+    bdl = [x for r in res for x in r[1].get("bd", [])]
+    if bdl:                                                  # 修复 R4：被挡检测的混淆（真的被挡只作记录）
+        b = np.array(bdl, float)
+        yb, p0 = b[:, 0] > 0.5, b[:, 1]
+        q = lambda x: [float(np.percentile(x, k)) for k in (1, 10, 50, 90, 99)] if len(x) else None  # noqa: E731
+        v["bd"] = {"n_test": int(len(b)), "n_blk_tested": int(yb.sum()),
+                   "n_blk_total": int(sum(r[1]["blocked"] for r in res)),
+                   "blk_p0_mean": float(p0[yb].mean()) if yb.any() else None,
+                   "blk_detect05": float(np.mean(p0[yb] > 0.5)) if yb.any() else None,
+                   "move_p0_mean": float(p0[~yb].mean()) if (~yb).any() else None,
+                   "move_false05": float(np.mean(p0[~yb] > 0.5)) if (~yb).any() else None,
+                   "move_false05_n": int(np.sum(p0[~yb] > 0.5)),
+                   "move_p0_sum": float(p0[~yb].sum()), "blk_p0_sum": float(p0[yb].sum()),
+                   "llr_blk_q": q(b[yb, 6]), "llr_move_q": q(b[~yb, 6]),
+                   "innov_move_q": q(b[~yb, 4]), "sqrtS1_move_q": q(b[~yb, 5]),
+                   "by_step": {f"{s_:.3f}": {"n_blk": int((yb & (np.abs(b[:, 3] - s_) < 1e-6)).sum()),
+                                             "blk_detect05": float(np.mean(p0[yb & (np.abs(b[:, 3] - s_) < 1e-6)] > 0.5))
+                                             if (yb & (np.abs(b[:, 3] - s_) < 1e-6)).any() else None}
+                               for s_ in (t10.A_STEP / 2, t10.A_STEP)}}
     nd = sum(r[1].get("n_det", 0) for r in res)
     if nd:
         v["vel_read_frac"] = sum(r[1]["n_vel"] for r in res) / max(nd, 1)
@@ -894,7 +957,7 @@ def main() -> int:
     ap.add_argument("--pdir", default=None, help="视觉柱子检测的目录（T5 下，放大计划 A3），带 _vp 的臂用")
     ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
     ap.add_argument("--freeze", type=Path, default=None, help="阶段 B final：冻结记录，核对不一致就不跑")
-    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2"), default="t11e",
+    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2", "r3"), default="t11e",
                     help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
     ap.add_argument("--diagnostic-allow-unpassed-readout", action="store_true",
                     help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
@@ -928,7 +991,8 @@ def main() -> int:
              "b-dev": lambda i: setup_episode(i, B_DEV_NS, 20261126),
              "b-final": lambda i: setup_episode(i, B_FINAL_NS, 20261127),
              "r1": lambda i: setup_episode(i, R1_NS, 20261129),
-             "r2": lambda i: setup_episode(i, R2_NS, 20261130)}[args.episodes_from]
+             "r2": lambda i: setup_episode(i, R2_NS, 20261130),
+             "r3": lambda i: setup_episode(i, R3_NS, 20261131)}[args.episodes_from]
     if args.episodes_from == "b-final":                    # 登记段：先核对冻结，再生成 final 回合
         if args.freeze is None:
             raise RuntimeError("b-final 只能带 --freeze 跑")
@@ -979,7 +1043,7 @@ def main() -> int:
             raise RuntimeError(f"{args.pdir} 各种子的柱子解码参数不同")
         A3.PIL_THR, A3.PCL_R, A3.PCL_MIN, A3.FALLBACK = dec["thr"], dec["cluster_r"], dec["cluster_min"], dec["fallback"]
     ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS, "a3c": A3C_NS, "b-dev": B_DEV_NS,
-          "b-final": B_FINAL_NS, "r1": R1_NS, "r2": R2_NS}[args.episodes_from]
+          "b-final": B_FINAL_NS, "r1": R1_NS, "r2": R2_NS, "r3": R3_NS}[args.episodes_from]
     log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
     t11d2_ref = {r["seed"]: r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"]}
@@ -1125,6 +1189,13 @@ def main() -> int:
                 if "timeout_end" in bv:
                     te = bv["timeout_end"]
                     ex += f"；超时回合结束时真实离目标中位 {te['true_dist_median']:.2f}、估计 {te['est_dist_median']:.2f}"
+            if "blocked_per_move" in v:                     # 修复 R4
+                ex += f" | 每回合走动 {v['moves_per_ep']:.1f} 步，每步被挡 {v['blocked_per_move']:.4f}"
+            if "bd" in v:
+                bq = v["bd"]
+                ex += (f" | 被挡检测：检验 {bq['n_test']} 次，真被挡 {bq['n_blk_tested']}/{bq['n_blk_total']} 次被检验，"
+                       f"其中 p0 > 0.5 占 {bq['blk_detect05']}（p0 均值 {bq['blk_p0_mean']}）；"
+                       f"走了的步 p0 > 0.5 有 {bq['move_false05_n']} 次（p0 合计 {bq['move_p0_sum']:.2f}）")
             if "cf" in v:
                 ex += " | 反事实 10 步误差 " + "，".join(f"{k} {x['median']:.3f}（{x['n']}）" for k, x in v["cf"].items() if x["median"] is not None)
             log(f"[s{seed} {arm}] 成功 {v['success']:.2f} 撞上 {v['collision']:.2f} 超时 {v['timeout']:.2f} | 近处速度误差 "
