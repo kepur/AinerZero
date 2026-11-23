@@ -54,6 +54,7 @@ def artifacts(main_arm: str) -> dict:
     for s in SEEDS:
         out[f"T5/t11c1b/ckpt/detb-s{s}.safetensors"] = None
         out[f"T5/t11g-b/ckpt/detg-s{s}.safetensors"] = None
+        out[f"T5/t11e1b/ckpt/detv-s{s}.safetensors"] = None      # 速度读出（t11e2 --vdir 默认 t11e1b），A39 指出漏列
         if "_vp" in main_arm:
             out[f"T5/a3-pillar/ckpt/detp-s{s}.safetensors"] = None
     for j in ("T5/t11c1c/results.json", "T5/t11g-b/results.json", "T5/t11g3/results.json", "T5/t11e1b/results.json",

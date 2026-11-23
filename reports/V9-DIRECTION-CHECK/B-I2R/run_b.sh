@@ -32,7 +32,7 @@ while true; do
   killed=0
   while kill -0 $pid 2> /dev/null; do
     sleep 10
-    if [ $(( $(date +%s) - start )) -gt $CAP ]; then kill $pid; killed=1; break; fi
+    if [ $(( $(date +%s) - start )) -gt $CAP ]; then pkill -TERM -P $pid 2> /dev/null; kill $pid; killed=1; break; fi
   done
   wait $pid; rc=$?
   el=$(( $(date +%s) - start ))
