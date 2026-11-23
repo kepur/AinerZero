@@ -73,7 +73,9 @@ CONFIRM_P, DROP_P, NEW_RANGE, POSE_RANGE = 3, 10, 4.5, 5.5
 MISS_P = 3
 # 放大计划 A3-e（_vpnf）：同 _vpn，但修正和细化用到 FAR_RANGE 以内的检测（σ_p 超出拟合范围时按最后两档线性外推），
 # 新柱子看到 CONFIRM_PF 次就转正。
-FAR_RANGE, CONFIRM_PF = 7.0, 2    # 放大计划阶段 B：dev 在冻结前测耗时与波动；final 只在冻结核对通过后生成
+FAR_RANGE, CONFIRM_PF = 7.0, 2
+# 放大计划 A3-f（_kf）：朝向已知时「位姿 + 转正的柱子」是线性系统，用完整协方差的卡尔曼滤波联合估计
+# （线性 EKF-SLAM）。待定与漏看规则同 _vpn；柱子转正时用这一次观测加进状态，带上与位姿的协方差。    # 放大计划阶段 B：dev 在冻结前测耗时与波动；final 只在冻结核对通过后生成
 
 
 class GDetector:
@@ -423,7 +425,11 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     est_map: list[list] = []
     sig_c, sig_s = sig_table
     tp = arm.endswith("_tp")                              # 放大计划 A2：每步把估计位姿换成真值位姿（诊断）
-    vp = "_vp" in arm                                     # 放大计划 A3：柱子观测换成视觉检测
+    kf = "_kf" in arm                                     # 放大计划 A3-f：位姿与柱子的联合卡尔曼滤波
+    vp = "_vp" in arm or kf                               # 放大计划 A3：柱子观测换成视觉检测
+    if kf:
+        KX, KS = start.astype(float).copy(), np.zeros((2, 2))   # 状态：位姿，再接各转正柱子的位置
+        k_rad, k_tent = [], []                                # 转正柱子的半径与次数；待定 [x, y, 半径, 次数, 最后一步, 漏看]
     vpnf = "_vpnf" in arm                                 # 放大计划 A3-e
     vpn = "_vpn" in arm                                   # 放大计划 A3-d（_vpnf 也算）
     vpm = "_vpm" in arm or vpn                            # 放大计划 A3-c：视觉柱子加待定、细化、限距
@@ -471,7 +477,58 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
         truth = ep.steps[t].positions
         if tp:
             a_est, P = a_true.copy(), 0.0
-        if vp:
+        if kf:
+            discs_cam, pil_cam = det.observe(a_true, heading, truth, true_pil)
+            ch, sh = math.cos(heading), math.sin(heading)
+            for cen, rad, _ in pil_cam:
+                rng_ = math.hypot(*cen)
+                if rng_ > POSE_RANGE:
+                    continue
+                zr = np.array([cen[0] * ch - cen[1] * sh, cen[0] * sh + cen[1] * ch])   # 柱心减位姿，世界方向
+                Rm = sp_fn(rng_) ** 2
+                a = KX[:2]
+                nl = len(k_rad)
+                if nl:
+                    dl = [float(np.hypot(*(KX[2 + 2 * q:4 + 2 * q] - (a + zr)))) for q in range(nl)]
+                    q = int(np.argmin(dl))
+                    if dl[q] < t11a.ASSOC:                    # 转正的柱子：联合更新位姿与全部柱子
+                        n = len(KX)
+                        H = np.zeros((2, n)); H[:, :2] = -np.eye(2); H[:, 2 + 2 * q:4 + 2 * q] = np.eye(2)
+                        Sy = H @ KS @ H.T + Rm * np.eye(2)
+                        Kg = KS @ H.T @ np.linalg.inv(Sy)
+                        KX = KX + Kg @ (zr - (KX[2 + 2 * q:4 + 2 * q] - KX[:2]))
+                        KS = (np.eye(n) - Kg @ H) @ KS
+                        KS = 0.5 * (KS + KS.T)
+                        k_rad[q][1] += 1; k_rad[q][0] += (max(rad, 0.1) - k_rad[q][0]) / k_rad[q][1]
+                        rec["n_pose_fix"] += 1
+                        continue
+                g_ = a + zr
+                dt_ = [float(np.hypot(*(np.array(m[:2]) - g_))) for m in k_tent]
+                if dt_ and min(dt_) < t11a.ASSOC:
+                    j = int(np.argmin(dt_)); m = k_tent[j]
+                    m[3] += 1; m[0] += (g_[0] - m[0]) / m[3]; m[1] += (g_[1] - m[1]) / m[3]
+                    m[2] += (max(rad, 0.1) - m[2]) / m[3]; m[4] = t
+                    if m[3] >= CONFIRM_P:                     # 转正：用这一次观测加进状态
+                        n = len(KX)
+                        KX = np.concatenate([KX, KX[:2] + zr])
+                        S2 = np.zeros((n + 2, n + 2)); S2[:n, :n] = KS
+                        S2[:n, n:] = KS[:, :2]; S2[n:, :n] = KS[:2, :]
+                        S2[n:, n:] = KS[:2, :2] + Rm * np.eye(2)
+                        KS = S2
+                        k_rad.append([m[2], 1])
+                        k_tent[j] = None
+                    k_tent = [x for x in k_tent if x is not None]
+                else:
+                    k_tent.append([g_[0], g_[1], max(rad, 0.1), 1, t, 0])
+            for m in k_tent:                                  # 漏看：该看到没看到（同 _vpn）
+                if m[4] == t:
+                    continue
+                d_ = np.array(m[:2]) - KX[:2]
+                if abs(E.wrap(math.atan2(d_[1], d_[0]) - heading)) <= math.pi / 4 and np.hypot(*d_) <= POSE_RANGE:
+                    m[5] += 1
+            k_tent = [m for m in k_tent if m[5] < MISS_P]
+            a_est, P = KX[:2].copy(), float(np.trace(KS[:2, :2]) / 2)
+        elif vp:
             discs_cam, pil_cam = det.observe(a_true, heading, truth, true_pil)
             ch, sh = math.cos(heading), math.sin(heading)
             for cen, rad, _ in pil_cam:
@@ -540,7 +597,10 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                 P = P * Rv / (P + Rv)
             else:
                 est_map.append([guess[0], guess[1], r, P + t11a.OBS_SIGMA ** 2])
-        used_map = [m for m in est_map if m[5]] if vpm else est_map
+        if kf:
+            used_map = [[KX[2 + 2 * q], KX[3 + 2 * q], k_rad[q][0]] for q in range(len(k_rad))]
+        else:
+            used_map = [m for m in est_map if m[5]] if vpm else est_map
         pillars = tuple((m[0], m[1], m[2]) for m in used_map)
         tracker.pillars = t11a.pad_pillars(pillars)
         pose_var[0] = P
@@ -585,6 +645,9 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             cmd = np.array([math.cos(h), math.sin(h)]) * s
             ego_disp = cmd
             a_est = a_est + cmd
+            if kf:
+                KX[:2] += cmd
+                KS[:2, :2] += t11a.MOTION_SIGMA ** 2 * np.eye(2)
             P += t11a.MOTION_SIGMA ** 2
             new_true = a_true + cmd + rng.normal(0, t11a.MOTION_SIGMA, 2)
             if t10.free_point(new_true, true_pil):
@@ -599,7 +662,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
         if np.linalg.norm(a_true - goal) < t10.REACH:
             rec["map"] = map_stats(used_map, true_pil)
             return "success", rec, None
-    rec["map"] = map_stats([m for m in est_map if m[5]] if vpm else est_map, true_pil)
+    rec["map"] = map_stats(used_map, true_pil)
     return "timeout", rec, None
 
 
@@ -954,7 +1017,7 @@ def main() -> int:
         log(f"[T11f 读法] G_p = {lb['G_p']:+.3f}（配对 {w} 比 {l}），G_p50 = {lb['G_p50']:+.3f}，G_d = {lb['G_d']:+.3f}；3 米内速度误差 "
             + "，".join(f"{a} {v:.3f}" for a, v in lb["vel_err"].items()) + f" → {lb['reading']}")
         summary["loc_bound"] = lb
-    for vm, tag in (("full_gc_vp", "A3 回路"), ("full_gc_vpm", "A3-c 回路"), ("full_gc_vpn", "A3-d 回路")):
+    for vm, tag in (("full_gc_vp", "A3 回路"), ("full_gc_vpm", "A3-c 回路"), ("full_gc_vpn", "A3-d 回路"), ("full_gc_kf", "A3-f 回路")):
         vsh = vm + "_shift"
         if not all(a in arms for a in ("full_gc", vm, vsh)):
             continue
@@ -968,7 +1031,7 @@ def main() -> int:
         av["pass"] = bool(av["ratio_vp"] >= 0.95 and av["ratio_shift"] >= 0.95)
         log(f"[{tag}判定] {vm} / full_gc = {av['ratio_vp']:.3f}（配对 {w} 比 {l}）；{vsh} / {vm} = {av['ratio_shift']:.3f}；"
             f"位姿误差 " + "，".join(f"{a} {x:.3f}" for a, x in av["pose_err"].items()) + " → " + ("成立" if av["pass"] else "不成立"))
-        summary[{"full_gc_vp": "a3_verdict", "full_gc_vpm": "a3c_verdict", "full_gc_vpn": "a3d_verdict"}[vm]] = av
+        summary[{"full_gc_vp": "a3_verdict", "full_gc_vpm": "a3c_verdict", "full_gc_vpn": "a3d_verdict", "full_gc_kf": "a3f_verdict"}[vm]] = av
     for gm, tag in (("full_g", "T11g-2"), ("full_gc", "T11g-3 回路")):
         gsh = gm + "_shift"
         if not all(a in arms for a in ("full", gm, gsh)):
