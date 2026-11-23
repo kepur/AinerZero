@@ -67,7 +67,7 @@ B_DEV_NS, B_FINAL_NS = "dirchk-b-dev", "dirchk-b-final"
 A3C_NS = "dirchk-a3c-eval"
 R1_NS = "dirchk-r1-eval"                                 # 修复 R1：拆 struct90m − full_gc 的诊断回合（BOARD「修复 R1 细化」）
 R2_NS = "dirchk-r2-eval"                                 # 修复 R2：到达容差的确认段（BOARD「修复 R2 细化」）
-DIAG_TOKENS = ("_tp", "_ms", "_km", "_r7", "_pl", "_nn", "_eq")   # 诊断记号，可叠加；去掉后才是定位上限臂（PMODE）的名字
+DIAG_TOKENS = ("_tp", "_ms", "_km", "_r7", "_pl", "_nn", "_eq", "_bk", "_mp")   # 诊断记号，可叠加；去掉后才是定位上限臂（PMODE）的名字
 # 修复 R1-c：_pl 规划换成 struct90m 的 t10.plan（到达容差 0.4）；_nn 真实移动不加执行噪声；_eq 与 run_struct 对齐随机数流
 # （只许与 _tp、_km 同用：跳过位姿修正那段循环，它在真值位姿下不改变位姿只耗随机数；执行噪声另用一条随机数流；
 #   检测不做「减真值位姿加估计位姿」，两者逐位相同），用来逐回合核对差别是否列全
@@ -473,6 +473,16 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     mk = re.search(r"_at(\d+)", arm)                      # 修复 R2：到达容差随位姿方差调整
     at_k = int(mk.group(1)) / 10 if mk else None
     rec["pose_cal"] = []                                  # 修复 R2：离目标（估计）1.5 米内的 (估计离目标, 位姿误差, √P)
+    bk = "_bk" in arm                                     # 修复 R3 诊断：被真柱子挡住时估计位姿也不走（理想的碰触感知）
+    mp = "_mp" in arm                                     # 修复 R3 诊断：位姿修正用柱子的真实位置（理想地图，只用于修正；自建地图照建、照用于规划）
+    rec["pose_blk"] = []                                  # 修复 R3：同 pose_cal 的步，(位姿误差, 离上次被挡的步数；没被挡过记 -1)
+    blk_t, blk_run, blk_max = -1, 0, 0                    # 修复 R3：上次被挡的步、连着被挡的步数、最长连续
+    rec["first_blk"] = -1
+
+    def fin():                                            # 修复 R3：回合结束时的 [真实离目标, 估计离目标, 位姿误差, 被挡次数, 最长连续被挡]
+        rec["end"] = [float(np.linalg.norm(a_true - goal)), float(np.linalg.norm(a_est - goal)),
+                      float(np.linalg.norm(a_est - a_true)), rec["blocked"], blk_max]
+        rec["map"] = map_stats(used_map, true_pil)
     if eq and not (tp and km):
         raise ValueError("_eq 只能与 _tp、_km 同用")
     kf = "_kf" in arm                                     # 放大计划 A3-f：位姿与柱子的联合卡尔曼滤波
@@ -485,6 +495,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     vpnf = "_vpnf" in arm                                 # 放大计划 A3-e
     vpn = "_vpn" in arm                                   # 放大计划 A3-d（_vpnf 也算）
     vpm = "_vpm" in arm or vpn                            # 放大计划 A3-c：视觉柱子加待定、细化、限距
+    if mp and (vp or kf):
+        raise ValueError("_mp 只用于结构化柱子观测")
     if vp:
         spc, sps = g["sig_p"]
         spc, sps = np.asarray(spc, float), np.asarray(sps, float)
@@ -647,12 +659,20 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             j = min(range(len(est_map)), key=lambda i: np.hypot(*(np.array(est_map[i][:2]) - guess)), default=None)
             if j is not None and np.hypot(*(np.array(est_map[j][:2]) - guess)) < t11a.ASSOC:
                 rec["n_pose_fix"] += 1
-                a_obs = np.array(est_map[j][:2]) - rel
-                Rv = t11a.OBS_SIGMA ** 2 + est_map[j][3]
+                if mp:
+                    a_obs, Rv = np.array([cx, cy]) - rel, t11a.OBS_SIGMA ** 2
+                else:
+                    a_obs = np.array(est_map[j][:2]) - rel
+                    Rv = t11a.OBS_SIGMA ** 2 + est_map[j][3]
                 a_est = (a_est * Rv + a_obs * P) / (P + Rv) if P + Rv > 0 else a_est
                 P = P * Rv / (P + Rv)
             else:
                 est_map.append([guess[0], guess[1], r, P + t11a.OBS_SIGMA ** 2])
+                if mp:                                       # 理想地图：新柱子也按真实位置修正
+                    rec["n_pose_fix"] += 1
+                    a_obs, Rv = np.array([cx, cy]) - rel, t11a.OBS_SIGMA ** 2
+                    a_est = (a_est * Rv + a_obs * P) / (P + Rv)
+                    P = P * Rv / (P + Rv)
         if kf:
             used_map = [[KX[2 + 2 * q], KX[3 + 2 * q], k_rad[q][0]] for q in range(len(k_rad))]
             if kfp:
@@ -702,6 +722,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             field, field_key = t10.distance_field(goal, pillars), key
         if np.linalg.norm(a_est - goal) < 1.5:
             rec["pose_cal"].append((float(np.linalg.norm(a_est - goal)), float(np.linalg.norm(a_est - a_true)), float(math.sqrt(P))))
+            rec["pose_blk"].append((float(np.linalg.norm(a_est - a_true)), t - blk_t if blk_t >= 0 else -1))
         if at_k is not None:
             h, s = plan_tol(a_est, goal, field, pillars, pred, min(REACH_HI, max(REACH_LO, REACH_HI - at_k * math.sqrt(P))))
         elif r40t:
@@ -723,15 +744,26 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                 a_true = new_true
             else:
                 rec["blocked"] += 1                          # 被真柱子挡住，真实位置没动，估计位置照走
+                blk_run = blk_run + 1 if blk_t == t - 1 else 1
+                blk_max, blk_t = max(blk_max, blk_run), t
+                if rec["first_blk"] < 0:
+                    rec["first_blk"] = t
+                if bk:                                       # 修复 R3 诊断：知道自己没动，估计位姿与方差都退回
+                    a_est = a_est - cmd
+                    ego_disp = np.zeros(2)
+                    if kf:
+                        KX[:2] -= cmd
+                        KS[:2, :2] -= t11a.MOTION_SIGMA ** 2 * np.eye(2)
+                    P = max(P - t11a.MOTION_SIGMA ** 2, 0.0)
         rec["pose_err"].append(float(np.linalg.norm(a_est - a_true)))
         dn = np.linalg.norm(ep.steps[t + 1].positions - a_true, axis=-1)
         if dn.min() < t10.HIT:
-            rec["map"] = map_stats(used_map, true_pil)
+            fin()
             return "collision", rec, int(np.argmin(dn)) in prev_near
         if np.linalg.norm(a_true - goal) < t10.REACH:
-            rec["map"] = map_stats(used_map, true_pil)
+            fin()
             return "success", rec, None
-    rec["map"] = map_stats(used_map, true_pil)
+    fin()
     return "timeout", rec, None
 
 
@@ -762,6 +794,31 @@ def summarize(res, sec):
                          "z_median": float(np.median(z)), "z_p90": float(np.percentile(z, 90)), "z_p99": float(np.percentile(z, 99)),
                          **{f"exceed_k{k}": float(np.mean(pc[:, 1] > np.minimum(REACH_HI - REACH_LO, k * pc[:, 2])))
                             for k in (1.5, 2.0, 2.5, 3.0)}}
+    if "end" in res[0][1]:                                   # 修复 R3：被挡与回合结束时的状态
+        ends = [[round(x, 4) for x in r[1]["end"][:3]] + r[1]["end"][3:] + [r[1]["first_blk"]] for r in res]
+        v["ep_end"] = ends
+        pb = np.array([x for r in res for x in r[1]["pose_blk"]], float).reshape(-1, 2)
+        bo = {o: [e[3] for e, q in zip(ends, outc) if q == o] for o in ("success", "collision", "timeout")}
+        v["blk"] = {"blocked_by_outcome": {o: (float(np.mean(x)) if x else None) for o, x in bo.items()},
+                    "ep_frac_blocked": float(np.mean([e[3] > 0 for e in ends])),
+                    "max_run_p90": float(np.percentile([e[4] for e in ends], 90))}
+        if len(pb):
+            tail = pb[:, 0] > 0.15                                 # 目标附近误差 > 0.15 的步
+            rec10 = (pb[:, 1] >= 0) & (pb[:, 1] <= 10)
+            nev = pb[:, 1] < 0
+            v["blk"].update({"n_near": int(len(pb)), "frac_tail": float(tail.mean()),
+                             "tail_after_blk10": float(rec10[tail].mean()) if tail.any() else None,
+                             "all_after_blk10": float(rec10.mean()),
+                             "tail_never_blk": float(nev[tail].mean()) if tail.any() else None,
+                             "all_never_blk": float(nev.mean()),
+                             "err_p90_never_blk": float(np.percentile(pb[nev, 0], 90)) if nev.any() else None,
+                             "err_p90_ever_blk": float(np.percentile(pb[~nev, 0], 90)) if (~nev).any() else None})
+        to = [e for e, q in zip(ends, outc) if q == "timeout"]
+        if to:
+            v["blk"]["timeout_end"] = {"true_dist_median": float(np.median([e[0] for e in to])),
+                                       "est_dist_median": float(np.median([e[1] for e in to])),
+                                       "pose_err_median": float(np.median([e[2] for e in to])),
+                                       "frac_est_within_04": float(np.mean([e[1] < REACH_HI for e in to]))}
     nd = sum(r[1].get("n_det", 0) for r in res)
     if nd:
         v["vel_read_frac"] = sum(r[1]["n_vel"] for r in res) / max(nd, 1)
@@ -1058,6 +1115,16 @@ def main() -> int:
                 if dv_.get("jitter_median") is not None:
                     ex += (f" | 3 米内 p90 {dv_['p90_within3']:.3f}、>0.2 占 {dv_['frac_gt0.2_within3']:.3f}；相邻帧跳动/DT 中位 {dv_['jitter_median']:.3f}"
                            f" p90 {dv_['jitter_p90']:.3f}，误差相邻帧相关 {dv_['lag1_corr']:.2f}")
+            if "blk" in v:                                  # 修复 R3
+                bv = v["blk"]
+                ex += (f" | 被挡：有被挡的回合 {bv['ep_frac_blocked']:.2f}，每回合按结局 "
+                       + "，".join(f"{o} {x:.2f}" for o, x in bv["blocked_by_outcome"].items() if x is not None))
+                if bv.get("tail_after_blk10") is not None:
+                    ex += (f"；目标附近误差 > 0.15 占 {bv['frac_tail']:.3f}，其中被挡后 10 步内 {bv['tail_after_blk10']:.2f}（全体 {bv['all_after_blk10']:.2f}），"
+                           f"回合里没被挡过 {bv['tail_never_blk']:.2f}（全体 {bv['all_never_blk']:.2f}）")
+                if "timeout_end" in bv:
+                    te = bv["timeout_end"]
+                    ex += f"；超时回合结束时真实离目标中位 {te['true_dist_median']:.2f}、估计 {te['est_dist_median']:.2f}"
             if "cf" in v:
                 ex += " | 反事实 10 步误差 " + "，".join(f"{k} {x['median']:.3f}（{x['n']}）" for k, x in v["cf"].items() if x["median"] is not None)
             log(f"[s{seed} {arm}] 成功 {v['success']:.2f} 撞上 {v['collision']:.2f} 超时 {v['timeout']:.2f} | 近处速度误差 "
