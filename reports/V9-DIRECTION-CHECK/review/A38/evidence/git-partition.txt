@@ -1,0 +1,26 @@
+===== git log criteria vs results =====
+a0f40248 2026-11-22 17:47:01 +0000 Direction check T11g-3 (exploratory): vote-clustered disc-centre localization passes on the fresh dirchk-t11g3-eval episodes - combined I2 agent 0.690 -> 0.817 (58 vs 20 paired), shift 0.988, velocity error 0.446x of current (0.161, near the structured-precision bound 0.140), 3 m p90 0.11 with 3.8% above 0.2; 0.914 of the structured reference. Learned dynamics still level with hand-written rules on success; board summary, update log and COORDINATION updated
+b52862b2 2026-11-22 16:42:23 +0000 Direction check T11g-3 offline confirmation (exploratory, unused dirchk-t11g-test2): vote-clustered disc-centre decoding passes - within 5 m 0.055, range bins 0.15x/0.32x/0.41x of current, 3 m p90 0.108/0.099 with 2.6-2.8% above 0.2, recall 0.935 vs 0.843 for weighted mean at equal precision; t11e2.py gains _gc arms and the fresh dirchk-t11g3-eval episodes for the loop check
+3f35caee 2026-11-22 16:40:02 +0000 Direction check T11g-3 diagnosis and criteria (exploratory, before confirming): the velocity lag is heavy-tailed localization (p90 0.345, 17% above 0.2 vs 0.4% for the structured-precision bound), enlarging sigma only hurts; 73-85% of large errors come from components holding two discs. Vote clustering (clusters of >= 2 patches) keeps precision, lifts 5 m recall 0.839 -> 0.933 and cuts p90 to 0.099 on the old test set; confirmation on the unused dirchk-t11g-test2 set and a loop check on fresh dirchk-t11g3-eval episodes fixed before running
+67c11216 2026-11-22 15:46:25 +0000 Direction check T11g-2 diagnosis (T11d-2 episodes): in-loop localization with disc-centre regression is 0.042 within 3 m (1.13x offline, turned frames barely worse) and lifts success 0.733 -> 0.817 (44 vs 19), but velocity error stays 70% above the structured-precision bound; T11g-3 diagnosis (sigma x2/x3 arms, error tails, frame-to-frame jumps vs full_pstruct) fixed before running
+9d5d800e 2026-11-22 15:09:49 +0000 Direction check T11g-2 (exploratory, fresh dirchk-t11e-eval episodes): disc-centre localization lifts the combined I2 agent from 0.780 to 0.843 (0.941 of the structured reference), shift 0.972 and velocity error ratio 0.657 pass, but paired wins are 41 vs 22, short of 2:1, so not passed; gates unchanged. The gain only matches T11f's half-error arm, so a diagnosis on the T11d-2 episodes now logs in-loop single-frame localization error split by heading change
+177af53f 2026-11-22 14:13:57 +0000 Direction check T11g-b (exploratory): disc-centre regression trained to 36k steps with cosine decay passes all five criteria - within 5 m 0.062 vs current 0.180, range bins 0.16x/0.35x/0.45x, precision 0.804 -> 0.850 with recall kept, shift 1.08x, range slope 0.98-1.01; T11g-2 on the fresh dirchk-t11e-eval episodes is next
+9fd25cfd 2026-11-22 13:03:07 +0000 Direction check T11g (exploratory): disc-centre regression not passed - within 5 m 0.099 vs gate 0.09, near range fixed (0-1.5 m 0.046 vs 0.176) but 1.5-3 m and 3-5 m only 0.61x/0.63x of current; recall, precision (0.804 -> 0.842), shift ratio and range slope pass. Loss still falling at 18k, so T11g-b continues 18k steps with cosine decay under the same criteria; t11e2.py gains the T11g-2 wiring (--gdir, _g arms), smoke-tested only
+e83a1d63 2026-11-22 11:53:31 +0000 Direction check T11g diagnosis and criteria (exploratory, before running): with label-exact ground row and column the current decode reaches 0.083-0.089 within 5 m but stays at 0.16 below 1.5 m, and the network's ground row runs ~1 px low; T11g regresses the disc centre (log range, bearing) per patch on the T11c-1b components, pass needs 5 m error <= 0.09, every range bin <= 0.55x current, recall/precision kept, shift ratio and range slope 0.95-1.05; T11g-2 moves to the unused dirchk-t11e-eval episodes
+
+===== 02ff5b75 vs a0f40248 scripts =====
+
+===== namespaces in result artifacts before result commits =====
+-- dirchk-t11g-test2 before b52862b2 --
+NONE
+-- dirchk-t11g3-eval before a0f40248 --
+NONE
+
+===== where the names first appear (source, not results) =====
+3f35caee:reports/V9-DIRECTION-CHECK/BOARD.md:1922:  - **集合：** 新留出集 `dirchk-t11g-test2`，20 个世界，从没用过；外观用 DEFAULT 和 SHIFT_ALL；
+3f35caee:reports/V9-DIRECTION-CHECK/T5/t11g3.py:5:全都太小时留权重最大的一簇。每簇一个检测，距离校准沿用 T11g-b。在新留出集 `dirchk-t11g-test2` 上确认。
+3f35caee:reports/V9-DIRECTION-CHECK/T5/t11g3.py:36:TEST2_NS = "dirchk-t11g-test2"
+-----
+b52862b2:reports/V9-DIRECTION-CHECK/BOARD.md:1929:  - **回合：** 新命名空间 `dirchk-t11g3-eval`，100 个，起终点随机数 [20261124, i]；
+b52862b2:reports/V9-DIRECTION-CHECK/T10/t11e2.py:62:T11G3_NS = "dirchk-t11g3-eval"
+b52862b2:reports/V9-DIRECTION-CHECK/T10/t11e2.py:142:    """同 t10.setup_episode，只换命名空间与起终点随机数（T11g-3 回路：dirchk-t11g3-eval、[20261124, i]）。"""

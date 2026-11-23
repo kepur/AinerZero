@@ -1,0 +1,478 @@
+######## t11e2 GDetector / fit_sigma_g / log_det_err / sharpen / run_full flags ########
+----- grep -n -----
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:56:EVAL_NS = "dirchk-t11e-eval"
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:61:PMODE = {"full_p50": "p50", "full_pstruct": "pstruct", "full_detstruct": "detstruct"}
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:63:T11G3_NS = "dirchk-t11g3-eval"
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:115:def fit_sigma_g(pnet, gnet, cal_g, cal, decode=TG.raw_G):
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:140:def log_det_err(rec, z, truth, a_true, a_est, dh, t=-1):
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:155:def sharpen(z, tm, mode, rng):
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:167:def setup_episode(i, ns=EVAL_NS, seed0=20261123):
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:229:        use4 = len(self.hist) == E4.NF and all(abs(E.wrap(heading - h)) <= MAX_DH for _, h, _ in self.hist[:-1])
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:413:def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sigv_table, cf_models, v4=None, g=None):
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:416:    vel = "_v" in arm.replace("_vp", "")                 # _vp（视觉柱子）不是速度读出
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:417:    use4 = "_v4" in arm
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:446:    pmode = PMODE.get(arm[:-3] if tp else arm)
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:447:    if pmode == "p50":
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:451:    gmode = "_g" in arm
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:453:        gcl = "_gc" in arm                                   # g = {"net", "cal", "sig": {"mean", "cluster"}}
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:635:            elif pmode == "detstruct":
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:746:def paired(rows, a, b):
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:771:    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final"), default="t11e",
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:774:                    help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:799:             "t11g3": lambda i: setup_episode(i, T11G3_NS, 20261124),
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:817:    fr, _, ag, ps, vs = t11c1b.build(t11c1c.CAL_NS, args.n_cal, t5.EVAL_STRIDE, 3, list(t11c1c.CAL_KINDS), 8)
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:853:    ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS, "a3c": A3C_NS, "b-dev": B_DEV_NS,
+reports/V9-DIRECTION-CHECK/T10/t11e2.py:933:                row |= {"gcdir": args.gcdir, "decode_gc": {"cluster_r": TG3.CLUSTER_R, "cluster_min": TG3.CLUSTER_MIN},
+reports/V9-DIRECTION-CHECK/T5/t11g.py:317:    for ns, ks in ((t11c1c.CAL_NS, t11c1c.CAL_KINDS), (t11c1c.TEST_NS, ("DEFAULT", "SHIFT_ALL"))):
+reports/V9-DIRECTION-CHECK/T5/t11g.py:340:        fr, ag, ps, vs = sets[t11c1c.CAL_NS]
+reports/V9-DIRECTION-CHECK/T5/t11g3.py:36:TEST2_NS = "dirchk-t11g-test2"
+reports/V9-DIRECTION-CHECK/T5/t11g3.py:37:CLUSTER_R, CLUSTER_MIN = 0.35, 2
+reports/V9-DIRECTION-CHECK/T5/t11g3.py:53:                if np.linalg.norm(v[i] - c[0]) <= CLUSTER_R:
+reports/V9-DIRECTION-CHECK/T5/t11g3.py:105:    fr, _, _, ag, ps, vs = TG.build_g(TEST2_NS, args.n, t5.EVAL_STRIDE, 3, kinds, args.workers)
+reports/V9-DIRECTION-CHECK/T5/t11g3.py:106:    log(f"[data] {TEST2_NS}：{len(ag)} 个样本（新留出集）；{time.time() - t0:.0f}s")
+reports/V9-DIRECTION-CHECK/T5/t11g3.py:122:               "gdir": G_DIR, "calibration": {"G": cal_g}, "decode": {"cluster_r": CLUSTER_R, "cluster_min": CLUSTER_MIN},
+reports/V9-DIRECTION-CHECK/T5/t11c1c.py:35:CAL_NS, TEST_NS, OLD_NS = "dirchk-t11c1c-cal", "dirchk-t11c1c-test", "dirchk-t5-eval"
+reports/V9-DIRECTION-CHECK/T5/t11c1c.py:147:    for ns, kinds in ((CAL_NS, CAL_KINDS), (TEST_NS, TEST_KINDS), (OLD_NS, ("DEFAULT", "SHIFT_ALL"))):
+reports/V9-DIRECTION-CHECK/T5/t11c1c.py:155:    log(f"[data] 校准 {len(sets[CAL_NS][1])}、留出 {len(sets[TEST_NS][1])}、原评测 {len(sets[OLD_NS][1])} 个样本；{time.time() - t0:.0f}s")
+reports/V9-DIRECTION-CHECK/T5/t11c1c.py:160:        fr, ag, ps, vs, _ = sets[CAL_NS]
+
+----- sed GDetector + fit_sigma_g + log_det_err + sharpen -----
+class GDetector:
+    """T11g：连通块由原检测器给出（与 t11d.vis_detect 相同），位置由定位网络按块内概率加权读盘心，再做 T11g 的距离校准。"""
+
+    def __init__(self, pnet, gnet, appearance, cal_g, decode=TG.raw_G, pilnet=None):
+        self.pnet, self.gnet, self.appearance, self.cal_g, self.decode = pnet, gnet, appearance, cal_g, decode
+        self.pilnet = pilnet                                 # 放大计划 A3：同一帧上再读柱子
+        self.prev = None
+
+    def frame(self, agent, heading, positions, pillars):
+        kw = {} if self.appearance is None else {"appearance": self.appearance}
+        img, _ = t5.render((float(agent[0]), float(agent[1]), heading), positions, pillars, width=224, height=224, **kw)
+        return t5.to_uint8(img)
+
+    def observe(self, a_cam, heading, positions, pillars):
+        """渲染一帧，返回 (盘的检测，相机系；柱子检测 [(柱心, 半径, patch 数)]，没有柱子网络时为空)。"""
+        import mlx.core as mx
+        cur = self.frame(a_cam, heading, positions, pillars)
+        prev = self.prev if self.prev is not None else cur
+        self.prev = cur
+        x = mx.array(t5.to_patches(np.stack([prev, cur])[None]))
+        ob, og = np.array(self.pnet(x))[0], np.array(self.gnet(x))[0]
+        discs = [d for d, _ in TG.apply_calib(self.decode(ob, og), self.cal_g)]
+        pil = A3.raw_P(np.array(self.pilnet(x))[0]) if self.pilnet is not None else []
+        return discs, pil
+
+    @staticmethod
+    def to_map(discs, a_map, heading):
+        c, s = math.cos(heading), math.sin(heading)
+        return np.array([(a_map[0] + d[0] * c - d[1] * s, a_map[1] + d[0] * s + d[1] * c) for d in discs]).reshape(-1, 2)
+
+    def __call__(self, a_cam, a_map, heading, positions, pillars):
+        return self.to_map(self.observe(a_cam, heading, positions, pillars)[0], a_map, heading)
+
+
+def fit_sigma_g(pnet, gnet, cal_g, cal, decode=TG.raw_G):
+    """同 t11c2b.fit_sigma，解码换成 T11g 的盘心回归（decode：TG.raw_G 加权平均，或 TG3.raw_Gc 投票聚类）。"""
+    fr, ag, ps, vs = cal
+    rs, es = [], []
+    for kind in t11c1c.CAL_KINDS:
+        ob, og = t11c1c.infer(pnet, fr[kind]), t11c1c.infer(gnet, fr[kind])
+        for k in range(len(ob)):
+            ego, dist = t11c1c.D.ego_of(ag[k], ps[k])
+            ok = [j for j in range(6) if vs[k, j] >= t11c1.MIN_VIS and dist[j] <= 7.5]
+            if not ok:
+                continue
+            for d, _ in TG.apply_calib(decode(ob[k], og[k]), cal_g):
+                j = min(ok, key=lambda j: math.hypot(d[0] - ego[j, 0], d[1] - ego[j, 1]))
+                e = math.hypot(d[0] - ego[j, 0], d[1] - ego[j, 1])
+                if e <= t11c1c.PAIR_MAX:
+                    rs.append(math.hypot(*d)); es.append(e)
+    rs, es = np.array(rs), np.array(es)
+    centers, sig = [], []
+    for lo in np.arange(0, 8.0, t11c2b.SIG_BIN):
+        m = (rs >= lo) & (rs < lo + t11c2b.SIG_BIN)
+        if m.sum() >= t11c2b.SIG_MIN_PAIRS:
+            centers.append(lo + t11c2b.SIG_BIN / 2); sig.append(max(t11c2b.SIG_FLOOR, float(np.median(es[m])) / 1.177))
+    return np.array(centers), np.array(sig), len(rs)
+
+
+def log_det_err(rec, z, truth, a_true, a_est, dh, t=-1):
+    """T11g-2 诊断：检测与 5 米内真盘一一配对（≤ t11c1.MATCH），记 (真值距离, 单帧误差, 与上一帧的朝向差, 盘号, 步, 误差 x, 误差 y)。
+    不用随机数。"""
+    near = [j for j in range(len(truth)) if np.linalg.norm(truth[j] - a_true) <= 5.0]
+    if not len(z) or not near:
+        return
+    tm = (truth - a_true + a_est)[near]
+    cost = np.linalg.norm(z[:, None, :] - tm[None], axis=-1)
+    for r, c in hungarian(cost):
+        if cost[r, c] <= t11c1.MATCH:
+            e = z[r] - tm[c]
+            rec["det_err"].append((float(np.linalg.norm(truth[near[c]] - a_true)), float(cost[r, c]), float(dh),
+                                   int(near[c]), int(t), float(e[0]), float(e[1])))
+
+
+def sharpen(z, tm, mode, rng):
+    """与真盘一一配对（匈牙利，≤ t11c1.MATCH）的检测：p50 误差缩一半；pstruct 换成真值 + W.SIGMA 噪声。误检不动。"""
+    if not len(z) or not len(tm):
+        return z
+    d = np.linalg.norm(z[:, None, :] - tm[None], axis=-1)
+    out = z.copy()
+    for r, c in sorted(hungarian(d)):
+        if d[r, c] <= t11c1.MATCH:
+            out[r] = tm[c] + (0.5 * (z[r] - tm[c]) if mode == "p50" else rng.normal(0.0, W.SIGMA, 2))
+    return out
+
+
+----- sed run_full branch flags and z path -----
+def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sigv_table, cf_models, v4=None, g=None):
+    """照抄 t11d.run_full；带 _v 的臂换成 VelDetector + ManagedTrackerV；带 _v4 的臂换成 VelDetector4
+    （v4 = (vnet4, mode4, σ_v4 表)）。"""
+    vel = "_v" in arm.replace("_vp", "")                 # _vp（视觉柱子）不是速度读出
+    use4 = "_v4" in arm
+    rec = {"near": 0, "trk": [], "cf": [], "pose_err": [], "n_det": 0, "n_vel": 0, "vel_read_err": [],
+           "n_vel4": 0, "vel_read_err4": [], "det_err": [], "blocked": 0, "n_pose_fix": 0}
+    last_h = None
+    true_pil = ep.pillars
+    a_true = start.copy()
+    a_est, P = start.copy(), 0.0
+    heading = math.atan2(goal[1] - start[1], goal[0] - start[0])
+    est_map: list[list] = []
+    sig_c, sig_s = sig_table
+    tp = arm.endswith("_tp")                              # 放大计划 A2：每步把估计位姿换成真值位姿（诊断）
+    kf = "_kf" in arm                                     # 放大计划 A3-f：位姿与柱子的联合卡尔曼滤波
+    kfp = "_kfp" in arm                                   # 放大计划 A3-g：待定柱子也当障碍进规划（不参与位姿修正）
+    s90 = "_s90" in arm                                   # 放大计划 A3-g 对照：结构化柱子观测只给相机的 90° 视野、5.5 米以内
+    vp = "_vp" in arm or kf                               # 放大计划 A3：柱子观测换成视觉检测
+    if kf:
+        KX, KS = start.astype(float).copy(), np.zeros((2, 2))   # 状态：位姿，再接各转正柱子的位置
+        k_rad, k_tent = [], []                                # 转正柱子的半径与次数；待定 [x, y, 半径, 次数, 最后一步, 漏看]
+    vpnf = "_vpnf" in arm                                 # 放大计划 A3-e
+    vpn = "_vpn" in arm                                   # 放大计划 A3-d（_vpnf 也算）
+    vpm = "_vpm" in arm or vpn                            # 放大计划 A3-c：视觉柱子加待定、细化、限距
+    if vp:
+        spc, sps = g["sig_p"]
+        spc, sps = np.asarray(spc, float), np.asarray(sps, float)
+
+        def sp_fn(r):
+            if vpnf and len(spc) >= 2 and r > spc[-1]:            # A3-e：超出拟合范围按最后两档线性外推
+                return float(sps[-1] + (sps[-1] - sps[-2]) / (spc[-1] - spc[-2]) * (r - spc[-1]))
+            return float(np.interp(r, spc, sps))
+    pmode = PMODE.get(arm[:-3] if tp else arm)
+    if pmode == "p50":
+        sig_s = np.maximum(W.SIGMA, 0.5 * np.asarray(sig_s))
+    elif pmode in ("pstruct", "detstruct"):
+        sig_c, sig_s = np.array([0.0, 1.0]), np.array([W.SIGMA, W.SIGMA])
+    gmode = "_g" in arm
+    if gmode:
+        gcl = "_gc" in arm                                   # g = {"net", "cal", "sig": {"mean", "cluster"}}
+        sig_c, sig_s = g["sig"]["cluster" if gcl else "mean"]
+        if "_sig" in arm:                                    # T11g-3 诊断：σ(r) 整体放大，如 full_g_sig2
+            sig_s = np.asarray(sig_s) * float(arm.split("_sig")[1].split("_")[0])
+    pose_var = [0.0]
+    sigma_fn = lambda r: float(math.sqrt(np.interp(r, sig_c, sig_s) ** 2 + pose_var[0]))  # noqa: E731
+    shift = t5.SHIFT_ALL if arm.endswith("_shift") else None
+    if vel:
+        tracker = ManagedTrackerV(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["vism"])
+        vc, vs = sigv_table
+        sigv_fn = lambda r: float(math.sqrt(np.interp(r, vc, vs) ** 2 + (t11a.MOTION_SIGMA / W.DT) ** 2))  # noqa: E731
+        if use4:
+            vnet4, mode4, (vc4, vs4) = v4
+            det = VelDetector4(pnet, vnet, vnet4, mode4, shift, calib)
+            k4 = 3 if mode4 == "v3" else 1                     # 3 步位移的里程计噪声：σ·√3 /(3·DT)
+            sigv4_fn = lambda r: float(math.sqrt(np.interp(r, vc4, vs4) ** 2  # noqa: E731
+                                                 + (t11a.MOTION_SIGMA * math.sqrt(k4) / (k4 * W.DT)) ** 2))
+        else:
+            det = VelDetector(pnet, vnet, shift, calib)
+    else:
+        tracker = t11c2b.ManagedTracker(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["vism"])
+        det = (GDetector(pnet, g["net"], shift, g["cal"], TG3.raw_Gc if gcl else TG.raw_G, g.get("pilnet") if vp else None) if gmode
+               else t11c2.VisualDetector(pnet, shift, calib))
+    field, field_key = None, None
+...
+        if vel:
+            z, zv, rr = det(a_true, a_est, heading, truth, true_pil, ego_disp)
+            src = det.src if use4 else [None if v is None else "v2" for v in zv]
+            sv = [sigv4_fn(r) if sr == "v4" else sigv_fn(r) for r, sr in zip(rr, src)]
+            rec["n_det"] += len(z); rec["n_vel"] += sum(v is not None for v in zv)
+            rec["n_vel4"] += sum(sr == "v4" for sr in src)
+            tm = truth - a_true + a_est
+            for q, v, sr in zip(z, zv, src):
+                if v is None:
+                    continue
+                d = np.linalg.norm(tm - q, axis=-1); j = int(np.argmin(d))
+                if d[j] <= t11c2.COVER_D and np.linalg.norm(truth[j] - a_true) <= t11c2.COVER_R:
+                    e_ = float(np.linalg.norm(v - ep.steps[t].velocities[j]))
+                    rec["vel_read_err"].append(e_)
+                    if sr == "v4":
+                        rec["vel_read_err4"].append(e_)
+            tracker.step(z, a_est, heading, zv, sv)
+        else:
+            if gmode:
+                z = det.to_map(discs_cam, a_est, heading) if vp else det(a_true, a_est, heading, truth, true_pil)
+            elif pmode == "detstruct":
+                z = t11c2.detect90(a_true, heading, truth, true_pil, rng) - a_true + a_est
+            else:
+                z = t11d.vis_detect(det, a_true, a_est, heading, truth, true_pil)
+                if pmode:
+                    z = sharpen(z, truth - a_true + a_est, pmode, rng)
+            log_det_err(rec, z, truth, a_true, a_est, 0.0 if last_h is None else abs(E.wrap(heading - last_h)), t)
+            last_h = heading
+            tracker.step(z, a_est, heading)
+        prev_near = record(tracker, rec, t, ep, a_true, a_est, cf_models)
+
+----- sed paired and sigma call site -----
+def paired(rows, a, b):
+    w = l = 0
+    for r in rows:
+        for x, y in zip(r[a]["outcomes"], r[b]["outcomes"]):
+            w += x == "success" and y != "success"; l += x != "success" and y == "success"
+    return w, l
+
+    fr, _, ag, ps, vs = t11c1b.build(t11c1c.CAL_NS, args.n_cal, t5.EVAL_STRIDE, 3, list(t11c1c.CAL_KINDS), 8)
+    cal_runs = json.loads((HERE.parent / "T5" / "t11c1c" / "results.json").read_text())["runs"]
+        sc, ss, n_pairs = t11c2b.fit_sigma(pnet, calib, (fr, ag, ps, vs))
+        sc_ = vrow.get("scales", {"dr": 0.05, "db": 0.03})       # T11e-1 的缩放是 0.05 / 0.03，T11e-1b 记在结果里
+        E.DR_SCALE, E.DB_SCALE = sc_["dr"], sc_["db"]
+        if hashlib.sha256(vck.read_bytes()).hexdigest() != vrow["vnet_sha256"]:
+            raise RuntimeError(f"detv-s{seed} 与 {args.vdir} 登记的哈希不一致")
+        sv_table = (np.array(vrow["sigma_v"]["centers"]), np.array(vrow["sigma_v"]["sigma"]))
+        gpack = None
+        if g_runs:
+            grow = next(r for r in g_runs["runs"] if r["seed"] == seed)
+            gck = HERE.parent / "T5" / args.gdir / "ckpt" / f"detg-s{seed}.safetensors"
+            if hashlib.sha256(gck.read_bytes()).hexdigest() != grow["gnet_sha256"]:
+                raise RuntimeError(f"detg-s{seed} 与 {args.gdir} 登记的哈希不一致")
+            if grow["detector_sha256"] != hashlib.sha256(ck.read_bytes()).hexdigest():
+                raise RuntimeError(f"{args.gdir} 的连通块检测器不是 detb-s{seed}")
+            gnet = TG.load_gnet(seed, ck, gck)
+            gsc, gss, gn = fit_sigma_g(pnet, gnet, grow["calibration"]["G"], (fr, ag, ps, vs))
+            gpack = {"net": gnet, "cal": grow["calibration"]["G"], "sig": {"mean": (gsc, gss)}}
+            if has_gc:
+                csc, css, cn = fit_sigma_g(pnet, gnet, grow["calibration"]["G"], (fr, ag, ps, vs), TG3.raw_Gc)
+                gpack["sig"]["cluster"] = (csc, css)
+        if seed == 0 and not args.skip_repro:
+            ref = next(r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"] if r["seed"] == 0)
+            t10.SAFE = SAFE_MAIN
+            try:
+                old = [t11d2.setup_episode(i) for i in range(REPRO_N)]
+                got = [run_full("full", ep, s, g, m_self, pnet, None, np.random.default_rng([0, i, 13]), calib, (sc, ss), None, None)[0]
+                       for i, (ep, s, g) in enumerate(old)]
+            finally:
+                t10.SAFE = safe0
+            same = got == ref["full"]["outcomes"][:REPRO_N]
+            row["repro_t11d2_full_first20"] = same
+            log(f"[s0 复现] 抄写的 full 循环在 T11d-2 前 {REPRO_N} 回合上 {'逐回合相同' if same else '不同'}")
+
+----- sed t11g evaluate fit_calib judge -----
+LR_SCALE, B_SCALE = 0.05, 0.05
+WARMUP = 1000
+BINS = ((0.0, 1.5), (1.5, 3.0), (3.0, 5.0))
+SLOPE_OK = (0.95, 1.05)
+ARMS = ("base", "base_dec", "G", "G_raw")
+def fit_calib(raw_all, agent, pos, vis):
+    """同 t11c1c.fit_calibration：检测原始距离按 0.5 米分箱（≥ 20 对），取 (真值距离 − 原始距离) 的中位数。"""
+    pairs = []
+    for k, dets in enumerate(raw_all):
+        ego, dist = D.ego_of(agent[k], pos[k])
+        ok = [j for j in range(6) if vis[k, j] >= t11c1.MIN_VIS and dist[j] <= 7.5]
+        if not ok:
+            continue
+        for d, _ in dets:
+            j = min(ok, key=lambda j: math.hypot(d[0] - ego[j, 0], d[1] - ego[j, 1]))
+            if math.hypot(d[0] - ego[j, 0], d[1] - ego[j, 1]) <= t11c1c.PAIR_MAX:
+                pairs.append((math.hypot(*d), float(dist[j])))
+    pairs = np.array(pairs)
+    edges = np.arange(0, 8.0 + t11c1c.BIN, t11c1c.BIN)
+    centers, offs = [], []
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        m = (pairs[:, 0] >= lo) & (pairs[:, 0] < hi)
+        if m.sum() >= t11c1c.MIN_PAIRS:
+            centers.append((lo + hi) / 2); offs.append(float(np.median(pairs[m, 1] - pairs[m, 0])))
+    return {"centers": centers, "offsets": offs, "n_pairs": int(len(pairs))}
+
+
+def apply_calib(dets, cal):
+    if cal is None:
+        return dets
+    c, o = np.array(cal["centers"]), np.array(cal["offsets"])
+    out = []
+    for d, n in dets:
+        r = math.hypot(*d)
+        r2 = max(0.05, r + float(np.interp(r, c, o)))
+        out.append((d * r2 / r, n))
+    return out
+
+
+def evaluate(dets_all, agent, pos, vis):
+    """口径同 T11c-1c（D.score：精度、5 米内召回、误差中位数），另报按真值距离分档的误差和距离回归斜率。"""
+    sc = D.score([[(tuple(d), n, 0.0) for d, n in dets] for dets in dets_all], agent, pos, vis, None)
+    rows = []
+    for k, dets in enumerate(dets_all):
+        ego, dist = D.ego_of(agent[k], pos[k])
+        true_idx = [j for j in range(6) if vis[k, j] >= t11c1.MIN_VIS and dist[j] <= 7]
+        keep = [d for d, _ in dets if math.hypot(*d) <= 7.5]
+        if not keep or not true_idx:
+            continue
+        cost = np.array([[math.hypot(d[0] - ego[j, 0], d[1] - ego[j, 1]) for j in true_idx] for d in keep])
+        for r, c in hungarian(cost):
+            if cost[r, c] <= t11c1.MATCH:
+                j = true_idx[c]
+                rows.append((float(dist[j]), float(math.hypot(*keep[r])), float(cost[r, c])))
+    rows = np.array(rows).reshape(-1, 3)
+    out = {"precision": sc["precision"], "recall5": sc["recall5"], "err5_median": sc["err5_median"], "by_range": {}}
+    for lo, hi in BINS:
+        m = (rows[:, 0] >= lo) & (rows[:, 0] < hi)
+        out["by_range"][f"{lo}-{hi}"] = {"n": int(m.sum()), "median": float(np.median(rows[m, 2])) if m.any() else None}
+    m = (rows[:, 0] >= 0.5) & (rows[:, 0] < 5.0)
+    A = np.stack([rows[m, 0], np.ones(m.sum())], 1)
+    out["range_slope"] = float(np.linalg.lstsq(A, rows[m, 1], rcond=None)[0][0])
+    return out
+
+
+def judge(runs):
+    mean = lambda kind, arm, key: float(np.mean([math.inf if r["eval"][kind][arm][key] is None else r["eval"][kind][arm][key] for r in runs]))  # noqa: E731
+    val = lambda x: math.inf if x is None else x  # noqa: E731   （某档没有配对时按不成立算）
+    bins = {b: float(np.mean([val(r["eval"]["DEFAULT"]["G"]["by_range"][b]["median"]) for r in runs])) for b in (f"{lo}-{hi}" for lo, hi in BINS)}
+    base_bins = {b: float(np.mean([val(r["eval"]["DEFAULT"]["base"]["by_range"][b]["median"]) for r in runs])) for b in bins}
+    v = {"err5": mean("DEFAULT", "G", "err5_median"), "bins": bins, "base_bins": base_bins,
+         "recall": mean("DEFAULT", "G", "recall5"), "precision": mean("DEFAULT", "G", "precision"),
+         "base_recall": mean("DEFAULT", "base", "recall5"), "base_precision": mean("DEFAULT", "base", "precision"),
+         "shift_err5": mean("SHIFT_ALL", "G", "err5_median"), "shift_recall": mean("SHIFT_ALL", "G", "recall5"),
+         "slopes": {f"s{r['seed']} {kind}": r["eval"][kind]["G"]["range_slope"] for r in runs for kind in ("DEFAULT", "SHIFT_ALL")}}
+    v["c1"] = v["err5"] <= 0.09
+    v["c2"] = all(bins[b] <= 0.55 * base_bins[b] for b in bins)
+    v["c3"] = v["recall"] >= v["base_recall"] - 0.02 and v["precision"] >= v["base_precision"] - 0.02
+    v["c4"] = v["shift_err5"] <= 1.2 * v["err5"] and v["shift_recall"] >= 0.9 * v["recall"]
+    v["c5"] = all(SLOPE_OK[0] <= s <= SLOPE_OK[1] for s in v["slopes"].values())
+    v["pass"] = bool(v["c1"] and v["c2"] and v["c3"] and v["c4"] and v["c5"])
+    return v
+
+----- sed t11g3 raw_Gc -----
+"""T11g-3（方向验证板，探索，不算证据）：盘心回归的块内解码改成投票聚类，离线确认。只推理。
+
+连通块仍由 T11c-1b 检测器给出（阈值 10/11），定位网络用 T11g-b 的权重。块内每个 patch 投一票盘心；
+按原检测器概率从高到低，离已有簇心 ≤ 0.35 的并入（簇心取簇内加权平均），否则开新簇；少于 2 个 patch 的簇丢掉，
+全都太小时留权重最大的一簇。每簇一个检测，距离校准沿用 T11g-b。在新留出集 `dirchk-t11g-test2` 上确认。
+判据见 reports/V9-DIRECTION-CHECK/BOARD.md 的 T11g-3 细化。
+
+用法（仓库根目录）：
+    .venv/bin/python reports/V9-DIRECTION-CHECK/T5/t11g3.py --out reports/V9-DIRECTION-CHECK/T5/t11g3
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import fcntl
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import numpy as np  # noqa: E402
+
+import t5  # noqa: E402
+import t11c1  # noqa: E402
+import t11c1b  # noqa: E402
+import t11c1b_diag as D  # noqa: E402
+import t11c1c  # noqa: E402
+import t11g as TG  # noqa: E402
+from ainerzero.v9.experiments.s4.assign import hungarian  # noqa: E402
+
+TEST2_NS = "dirchk-t11g-test2"
+CLUSTER_R, CLUSTER_MIN = 0.35, 2
+G_DIR = "t11g-b"
+
+
+def raw_Gc(o_base, o6):
+    """原检测器的连通块，块内按投票聚类；返回 [(位置, 簇的 patch 数)]，格式同 t11g.raw_G。"""
+    prob, comps = TG.comps_of(o_base)
+    out = []
+    for comp in comps:
+        ij = tuple(np.array(comp).T)
+        r = np.exp(o6[..., 4][ij]); b = o6[..., 5][ij]
+        v = np.stack([r * np.cos(b), r * np.sin(b)], -1)
+        w = prob[ij]
+        clusters = []                                     # [(簇心, [下标])]
+        for i in np.argsort(-w, kind="stable"):
+            for c in clusters:
+                if np.linalg.norm(v[i] - c[0]) <= CLUSTER_R:
+                    c[1].append(i)
+                    c[0][:] = (w[c[1], None] * v[c[1]]).sum(0) / w[c[1]].sum()
+                    break
+            else:
+                clusters.append((v[i].copy(), [i]))
+        keep = [c for c in clusters if len(c[1]) >= CLUSTER_MIN] or [max(clusters, key=lambda c: w[c[1]].sum())]
+        out += [(cen.copy(), len(idx)) for cen, idx in keep]
+    return out
+
+
+----- sed D.score 5m -----
+        n_tp += len(matched)
+        for j in true_idx:
+            if dist[j] < 5:
+                nt5 += 1
+                if j in matched:
+                    tp5 += 1
+                    err5.append(matched[j])
+    out = {"precision": n_tp / max(n_det, 1), "n_det": n_det, "recall5": tp5 / max(nt5, 1),
+           "err5_median": float(np.median(err5)) if err5 else None, "n_true5": nt5}
+
+----- sed vis_detect camera -----
+def vis_detect(det, a_true, a_est, heading, positions, pillars):
+    """相机在真实位姿；检测换到地图坐标系时只能用估计位姿（朝向已知）。"""
+    import mlx.core as mx
+    cur = det.frame(a_true, heading, positions, pillars)
+    prev = det.prev if det.prev is not None else cur
+    det.prev = cur
+    o = np.array(det.net(mx.array(t5.to_patches(np.stack([prev, cur])[None]))))[0]
+    out = []
+    for (fwd, left), _, _ in t11c1c.calibrated(o, det.centers, det.offs):
+        out.append((a_est[0] + fwd * math.cos(heading) - left * math.sin(heading),
+                    a_est[1] + fwd * math.sin(heading) + left * math.cos(heading)))
+    return np.array(out).reshape(-1, 2)
+
+----- sed HEADINGS -----
+HEADINGS = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+CANDS = [(0.0, 0.0)] + [(h, s) for h in HEADINGS for s in (A_STEP / 2, A_STEP)]
+
+----- BOARD T11g-3 cluster sentence -----
+1746:  - **位置：** 定位网络在块内各 patch 读 log 距离和方位，按原检测器的概率加权平均；
+1750:  - **另报：** 只改解码的现状，即接地行取块内最低一排 patch 的加权平均、不取最大值。
+1870:  - **相邻帧跳动：** 盘移动时连通块里的 patch 增减，加权平均跟着跳。
+1900:  - **大误差的来源：** 误差超过 0.2 的检测里，73%–85% 的连通块里有两个盘（patch 标签），小误差里只有 4%–6%。视线上前后挨着的两个盘被原检测器连成一块，按概率加权平均后，结果落在两个盘之间；
+1905:    | 加权平均（T11g-b 现状） | 0.847 | 0.839 | 0.062 | 0.276 | 15.0% |
+1907:    | 投票聚类（半径 0.35） | 0.762 | 0.948 | 0.056 | 0.100 | 3.2% |
+1908:    | **投票聚类，簇 ≥ 2 个 patch** | **0.849** | **0.933** | 0.055 | 0.099 | 3.0% |
+1910:    | 投票聚类，半径 0.5，簇 ≥ 2 | 0.856 | 0.927 | 0.055 | 0.098 | 3.3% |
+1913:  - **外观全换时排序相同：** 簇 ≥ 2 个 patch 的精度 0.800、召回 0.927、p90 0.098，加权平均是 0.800、0.833、0.342；
+1919:  - 块内解码换成「投票聚类，簇 ≥ 2 个 patch，半径 0.35」，每簇一个检测，簇内按概率加权平均；
+1923:  - **对照：** 现状（T11c-1c），以及加权平均（T11g-b）；
+1927:    3. 5 米内召回 ≥ 加权平均 + 0.05，精度 ≥ 加权平均 − 0.02。
+1930:  - **臂：** struct90m、full、full_g（加权平均，即 T11g-2 的做法）、full_gc（投票聚类）、full_gc_shift、full_gc_prior。SAFE 0.85，3 个种子；
+1945:  | 默认 | 加权平均（T11g-b） | 0.844 | 0.843 | 0.067 | 0.028 / 0.048 / 0.109 | 0.303 | 14.2% |
+1952:    3. 召回 0.935 比加权平均高 0.092，精度 0.849 对 0.844；
+1962:    | full_g（加权平均） | 0.797 | 0.200 | 0.237 | 0.66 / 0.45 / 0.29 / 0.18 / 0.17 | 0.36 / 17% |
+1982:  3. 中间查出两个问题：中位数掩盖了拖尾，加权平均会把前后挨着的两个盘平均到中间；σ 放大不是修法；
+2038:  - 块内按投票聚类，半径 0.5，簇 ≥ 2 个 patch，做法同 T11g-3；
+
+----- CAL_NS -----
+CAL_NS, TEST_NS, OLD_NS = "dirchk-t11c1c-cal", "dirchk-t11c1c-test", "dirchk-t5-eval"
+
+----- episodes-from default at result-producing commit b52862b2 -----
+575:    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3"), default="t11e",
+578:                    help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
+
+----- gate at smoke commit 9fd25cfd -----
+526:    ap.add_argument("--episodes-from", choices=("t11e", "t11d2"), default="t11e",
+529:                    help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
+551:    if args.diagnostic_allow_unpassed_readout and args.episodes_from != "t11d2":
+566:    if needs_gate and not gate_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
+569:    has_g = any("_g" in a for a in arms)
+570:    if has_g and not args.gdir:
+572:    g_runs = json.loads((HERE.parent / "T5" / args.gdir / "results.json").read_text()) if has_g else None
+573:    if has_g and not g_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
