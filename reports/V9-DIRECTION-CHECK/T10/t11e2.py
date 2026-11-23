@@ -65,7 +65,10 @@ A3_NS = "dirchk-a3-eval"
 B_DEV_NS, B_FINAL_NS = "dirchk-b-dev", "dirchk-b-final"
 A3C_NS = "dirchk-a3c-eval"
 R1_NS = "dirchk-r1-eval"                                 # 修复 R1：拆 struct90m − full_gc 的诊断回合（BOARD「修复 R1 细化」）
-DIAG_TOKENS = ("_tp", "_ms", "_km", "_r7")               # 诊断记号，可叠加；去掉后才是定位上限臂（PMODE）的名字
+DIAG_TOKENS = ("_tp", "_ms", "_km", "_r7", "_pl", "_nn", "_eq")   # 诊断记号，可叠加；去掉后才是定位上限臂（PMODE）的名字
+# 修复 R1-c：_pl 规划换成 struct90m 的 t10.plan（到达容差 0.4）；_nn 真实移动不加执行噪声；_eq 与 run_struct 对齐随机数流
+# （只许与 _tp、_km 同用：跳过位姿修正那段循环，它在真值位姿下不改变位姿只耗随机数；执行噪声另用一条随机数流；
+#   检测不做「减真值位姿加估计位姿」，两者逐位相同），用来逐回合核对差别是否列全
 
 
 def diag_base(arm: str) -> str:
@@ -418,7 +421,7 @@ def run_struct(ep, start, goal, model, rng, cf_models):
     return "timeout", rec, None
 
 
-def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sigv_table, cf_models, v4=None, g=None):
+def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sigv_table, cf_models, v4=None, g=None, rng_m=None):
     """照抄 t11d.run_full；带 _v 的臂换成 VelDetector + ManagedTrackerV；带 _v4 的臂换成 VelDetector4
     （v4 = (vnet4, mode4, σ_v4 表)）。"""
     vel = "_v" in arm.replace("_vp", "")                 # _vp（视觉柱子）不是速度读出
@@ -435,6 +438,11 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     tp = "_tp" in arm                                     # 放大计划 A2：每步把估计位姿换成真值位姿（诊断）
     km = "_km" in arm                                     # 修复 R1：规划和跟踪器用已知的全部柱子（位姿修正仍用自建地图）
     r7 = "_r7" in arm                                     # 修复 R1：跟踪区域换成 struct90m 的 7 米
+    pl = "_pl" in arm                                     # 修复 R1-c：规划用 t10.plan
+    nn = "_nn" in arm                                     # 修复 R1-c：真实移动不加执行噪声
+    eq = "_eq" in arm                                     # 修复 R1-c：与 run_struct 对齐随机数流
+    if eq and not (tp and km):
+        raise ValueError("_eq 只能与 _tp、_km 同用")
     kf = "_kf" in arm                                     # 放大计划 A3-f：位姿与柱子的联合卡尔曼滤波
     kfp = "_kfp" in arm                                   # 放大计划 A3-g：待定柱子也当障碍进规划（不参与位姿修正）
     s90 = "_s90" in arm                                   # 放大计划 A3-g 对照：结构化柱子观测只给相机的 90° 视野、5.5 米以内
@@ -594,7 +602,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                 est_map[:] = [m for m in est_map if m[5] or m[7] < MISS_P]
             elif vpm:                                        # 待定太久没再看到就删
                 est_map[:] = [m for m in est_map if m[5] or t - m[6] <= DROP_P]
-        for k in (() if vp else t11a.visible_pillars(a_true, heading, true_pil)):
+        for k in (() if vp or eq else t11a.visible_pillars(a_true, heading, true_pil)):
             if s90:
                 d_ = np.array(true_pil[k][:2]) - a_true
                 if abs(E.wrap(math.atan2(d_[1], d_[0]) - heading)) > math.pi / 4 or np.hypot(*d_) > POSE_RANGE:
@@ -645,7 +653,9 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             if gmode:
                 z = det.to_map(discs_cam, a_est, heading) if vp else det(a_true, a_est, heading, truth, true_pil)
             elif pmode == "detstruct":
-                z = t11c2.detect90(a_true, heading, truth, true_pil, rng) - a_true + a_est
+                z = t11c2.detect90(a_true, heading, truth, true_pil, rng)
+                if not eq:
+                    z = z - a_true + a_est
             else:
                 z = t11d.vis_detect(det, a_true, a_est, heading, truth, true_pil)
                 if pmode:
@@ -658,7 +668,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
         key = (len(used_map), tuple(round(v, 1) for m in used_map for v in m[:2]))
         if key != field_key:
             field, field_key = t10.distance_field(goal, pillars), key
-        h, s = t11a.plan(a_est, goal, field, pillars, pred)
+        h, s = (t10.plan if pl else t11a.plan)(a_est, goal, field, pillars, pred)
         ego_disp = np.zeros(2)
         if s > 0:
             heading = h
@@ -669,7 +679,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                 KX[:2] += cmd
                 KS[:2, :2] += t11a.MOTION_SIGMA ** 2 * np.eye(2)
             P += t11a.MOTION_SIGMA ** 2
-            new_true = a_true + cmd + rng.normal(0, t11a.MOTION_SIGMA, 2)
+            new_true = a_true + cmd if nn else a_true + cmd + (rng if rng_m is None else rng_m).normal(0, t11a.MOTION_SIGMA, 2)
             if t10.free_point(new_true, true_pil):
                 a_true = new_true
             else:
@@ -977,8 +987,10 @@ def main() -> int:
                 else:
                     model = Mo.bounce if arm.endswith("_prior") else (m_sim if "_ms" in arm else m_self)   # _ms：修复 R1
                     cfm = {"learned": m_self, "prior": Mo.bounce} if arm in CF_ARMS else None
-                    res = [run_full(arm, ep, s, g, model, pnet, vnet, np.random.default_rng([seed, i, 13]), calib, (sc, ss),
-                                    sv_table, cfm, v4, gpack) for i, (ep, s, g) in enumerate(episodes)]
+                    eqa = "_eq" in arm                       # 修复 R1-c：主随机数流同 struct90m，执行噪声另用一条
+                    res = [run_full(arm, ep, s, g, model, pnet, vnet, np.random.default_rng([seed, i, 12 if eqa else 13]), calib,
+                                    (sc, ss), sv_table, cfm, v4, gpack,
+                                    np.random.default_rng([seed, i, 15]) if eqa else None) for i, (ep, s, g) in enumerate(episodes)]
             finally:
                 t10.SAFE = safe0
             v = summarize(res, time.time() - ta)
