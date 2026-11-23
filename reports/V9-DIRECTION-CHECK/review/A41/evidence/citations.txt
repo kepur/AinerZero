@@ -1,0 +1,68 @@
+===== PREREG gates and command =====
+**判定方法：**
+- 每条门都看三个种子、全部 final 回合上的成功率；
+- **区间：** 按回合整簇重抽样的 95% 百分位区间，4000 次，随机种子 0。簇是回合：三个种子跑的是同一批回合，彼此不独立；
+- **配对胜负：** 同一种子、同一回合上，A 成功而 B 不成功算 A 胜；
+- 实现：`reports/V9-DIRECTION-CHECK/B-I2R/judge_b.py`。
+
+| 编号 | 主张 | 门 |
+|---|---|---|
+| G1 | 去掉真值依赖后，合跑仍接近结构化参照 | 主臂 / struct90m ≥ 0.85 |
+| G2 | 换外观不掉 | 主臂_shift / 主臂 ≥ 0.95 |
+| G3 | 盘心回归加投票聚类的检测，胜过 T11d-2 的检测 | 主臂 − full ≥ 0.05，且区间下界 > 0；配对胜负只报告 |
+- **命令行（final）：** `.venv/bin/python reports/V9-DIRECTION-CHECK/T10/t11e2.py --out reports/V9-DIRECTION-CHECK/B-I2R/final --arms oracle,struct90m,full,full_gc,full_gc_shift,full_gc_prior --gdir t11g-b --episodes-from b-final --episodes 300 --freeze reports/V9-DIRECTION-CHECK/B-I2R/FREEZE.json`，由 `run_b.sh` 调用。
+- **分析：** `.venv/bin/python reports/V9-DIRECTION-CHECK/B-I2R/judge_b.py --results reports/V9-DIRECTION-CHECK/B-I2R/final/results.json --main full_gc --out reports/V9-DIRECTION-CHECK/B-I2R/final/verdict.json`。
+===== judge_b G3 line =====
+    w, l = paired(runs, main, "full")
+    g["G3_gain_vs_full"] = {"value": s[main] - s["full"], "ci": boot(lambda m: m[main].mean() - m["full"].mean(), mats, n_ep),
+                            "paired": [w, l], "threshold": 0.05}
+    x = g["G3_gain_vs_full"]
+    x["pass"] = bool(x["value"] >= 0.05 and x["ci"][0] > 0)          # r1：配对胜负只报告，不设门
+    g["G4_vel_ratio"] = {"value": ve[main] / ve["full"], "threshold": 0.75}
+===== ledger =====
+1:2026-11-23T07:56:54Z 开始 final：主臂 full_gc，臂 oracle,struct90m,full,full_gc,full_gc_shift,full_gc_prior，上限 10800s
+2:2026-11-23T10:02:12Z final exit=0 用时 7518s
+===== log freeze and repro =====
+[冻结] 一致
+[data] dirchk-b-final 300 个回合，校准集 680 个样本；85s
+[s0] 模型、σ(r)、σ_v(r) 就绪；314s
+[s0 复现] 抄写的 full 循环在 T11d-2 前 20 回合上 逐回合相同
+===== judge.txt =====
+1:G1_ratio_struct: 0.920 [+0.885, +0.955] 门 0.85 → 过
+2:G2_ratio_shift: 1.032 [+0.995, +1.070] 门 0.95 → 过
+3:G3_gain_vs_full: 0.040 [+0.008, +0.072] 配对 122 比 86 门 0.05 → 不过
+4:G4_vel_ratio: 0.481 门 0.75 → 过
+5:[只报告] learned_minus_prior: {'value': -0.02111111111111119, 'ci': (-0.04888888888888887, 0.005555555555555647), 'paired': [62, 81]}
+6:[只报告] main_over_oracle: 0.8049052396878483
+7:成功率 {'struct90m': 0.872, 'full': 0.762, 'full_gc': 0.802, 'full_gc_shift': 0.828, 'full_gc_prior': 0.823, 'oracle': 0.997} → 有门不过
+===== RESULT section 4 =====
+## 4. 一级自核（不是非作者复算）
+
+- 跑完后 `b_freeze.py check` 仍然一致；
+- `results.json` 的 `args` 与预登记 §2 的命令行一致：b-final、300 个回合、6 个臂、t11g-b、t11g3、t11e1b、带 `--freeze`；
+- 用独立脚本、另一个随机种子（12345）重抽样 4000 次：点估计与 `verdict.json` 逐位一致；区间 G1 [0.886, 0.953]、G2 [0.993, 1.070]、G3 [+0.007, +0.073]，与 `judge_b.py` 相差 ≤ 0.002；
+- 种子 0 的复现核对：抄写的 full 循环在 T11d-2 前 20 回合上逐回合相同（`log.txt`）。
+===== BOARD wording =====
+### 放大计划阶段 B 结果（11-23，登记确认段，`B-I2R/final/`，300 个回合 × 3 个种子，7518 秒）：四条门过三条，G3 不过
+- **登记：** 预登记 r2 冻结后只跑一次。复核卡 A38、A39（有条件，r2 已满足）、A40 都已验收。冻结核对一致三次：开跑前、生成 final 回合前、跑完后。详见 [B-I2R/RESULT.md](B-I2R/RESULT.md)。
+- **四条门：**
+
+  | 门 | 值 | 区间 | 门槛 | 判定 |
+  |---|---|---|---|---|
+  | G1 full_gc / struct90m | 0.920 | [0.885, 0.955] | ≥ 0.85 | 过 |
+  | G2 full_gc_shift / full_gc | 1.032 | [0.995, 1.070] | ≥ 0.95 | 过 |
+  | G3 full_gc − full | +0.040 | [+0.008, +0.072] | ≥ 0.05，且下界 > 0 | **不过** |
+  | G4 近处速度误差比 | 0.481 | — | ≤ 0.75 | 过 |
+
+  - 成功率：oracle 0.997，struct90m 0.872，full 0.762，full_gc 0.802，shift 0.828，prior 0.823；
+  - G3 的配对是 122 比 86（1.42），按 r0 的 2 比 1 也不过，r1 的放宽对结论没有影响。
+- **怎么读：**
+  - **能说的：** 去掉真值位姿、已知地图、结构化盘检测后，合跑在这个小世界里是结构化参照的 0.92 倍；换外观不掉；近处速度误差减半；
+  - **不能说的：** 「集成 I2 得到确认性支持」不成立，因为 G3 不过。新检测比 T11d-2 的好，区间下界 > 0，但增益没到预登记的 0.05；
+  - **增益一批比一批小：** T11g-3 +0.127、A2 +0.087、dev +0.037、final +0.040。决定采用投票聚类的那一批有挑选效应；
+  - **检测精度已经不是瓶颈：** 单帧定位误差 3 米内 0.035 对 0.127，接近原来的四分之一，但成功率只多 0.04。剩下离结构化参照的 0.070（配对 113 比 50）不在盘的定位上；
+  - **学到的动力学（只报告）：** 对手写规则 −0.021 [−0.049, +0.006]，配对 62 比 81。只在碰撞时预测更准（0.619 对 0.724），成功率上仍没价值，K1 不变。
+- **按规矩 5：** G3 没过，不进放大（阶段 C），先走修复循环。下一步的方向待用户定。
+===== pre-freeze name hits =====
+83323c3f^:reports/V9-DIRECTION-CHECK/B-I2R/PREREG.md:66:  - **final：** `dirchk-b-final`，300 个回合，起终点随机数 [20261127, i]。只在 `--freeze` 核对一致后才生成。
+83323c3f^:reports/V9-DIRECTION-CHECK/T10/t11e2.py:65:B_DEV_NS, B_FINAL_NS = "dirchk-b-dev", "dirchk-b-final"
