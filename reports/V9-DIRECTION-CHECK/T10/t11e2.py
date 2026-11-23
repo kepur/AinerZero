@@ -864,7 +864,7 @@ def main() -> int:
             raise RuntimeError(f"{args.pdir} 各种子的柱子解码参数不同")
         A3.PIL_THR, A3.PCL_R, A3.PCL_MIN, A3.FALLBACK = dec["thr"], dec["cluster_r"], dec["cluster_min"], dec["fallback"]
     ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS, "a3c": A3C_NS, "b-dev": B_DEV_NS,
-          "b-final": B_FINAL_NS}[args.episodes_from]
+          "b-final": B_FINAL_NS, "r1": R1_NS}[args.episodes_from]
     log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
     t11d2_ref = {r["seed"]: r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"]}
