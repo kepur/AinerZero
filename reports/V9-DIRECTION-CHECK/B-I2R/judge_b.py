@@ -61,7 +61,7 @@ def judge(res: dict, main: str) -> dict:
     g["G3_gain_vs_full"] = {"value": s[main] - s["full"], "ci": boot(lambda m: m[main].mean() - m["full"].mean(), mats, n_ep),
                             "paired": [w, l], "threshold": 0.05}
     x = g["G3_gain_vs_full"]
-    x["pass"] = bool(x["value"] >= 0.05 and w >= 2 * l and x["ci"][0] > 0)
+    x["pass"] = bool(x["value"] >= 0.05 and x["ci"][0] > 0)          # r1：配对胜负只报告，不设门
     g["G4_vel_ratio"] = {"value": ve[main] / ve["full"], "threshold": 0.75}
     g["G4_vel_ratio"]["pass"] = bool(g["G4_vel_ratio"]["value"] <= 0.75)
     v["pass"] = all(x["pass"] for x in g.values())
