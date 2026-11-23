@@ -831,7 +831,7 @@ def main() -> int:
         raise RuntimeError(f"{args.gcdir} 没有判为成立，按细化不跑 T11g-3 回路")
     if has_gc and any(r["gdir"] != args.gdir for r in gc_runs["runs"]):
         raise RuntimeError(f"{args.gcdir} 用的定位网络不是 {args.gdir}")
-    has_vp = any("_vp" in a for a in arms)
+    has_vp = any("_vp" in a or "_kf" in a for a in arms)        # _kf（A3-f）也用视觉柱子
     if has_vp and not args.pdir:
         raise RuntimeError("带 _vp 的臂要给 --pdir")
     p_runs = json.loads((HERE.parent / "T5" / args.pdir / "results.json").read_text()) if has_vp else None
