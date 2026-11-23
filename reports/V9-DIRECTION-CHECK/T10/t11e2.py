@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -65,16 +66,43 @@ A3_NS = "dirchk-a3-eval"
 B_DEV_NS, B_FINAL_NS = "dirchk-b-dev", "dirchk-b-final"
 A3C_NS = "dirchk-a3c-eval"
 R1_NS = "dirchk-r1-eval"                                 # 修复 R1：拆 struct90m − full_gc 的诊断回合（BOARD「修复 R1 细化」）
+R2_NS = "dirchk-r2-eval"                                 # 修复 R2：到达容差的确认段（BOARD「修复 R2 细化」）
 DIAG_TOKENS = ("_tp", "_ms", "_km", "_r7", "_pl", "_nn", "_eq")   # 诊断记号，可叠加；去掉后才是定位上限臂（PMODE）的名字
 # 修复 R1-c：_pl 规划换成 struct90m 的 t10.plan（到达容差 0.4）；_nn 真实移动不加执行噪声；_eq 与 run_struct 对齐随机数流
 # （只许与 _tp、_km 同用：跳过位姿修正那段循环，它在真值位姿下不改变位姿只耗随机数；执行噪声另用一条随机数流；
 #   检测不做「减真值位姿加估计位姿」，两者逐位相同），用来逐回合核对差别是否列全
 
 
+# 修复 R2（到达容差）：_r40t 到达容差固定 0.4、保留平手项；_at{k×10} 到达容差 = clip(0.4 − k·√P, 0.15, 0.4)、保留平手项，
+# P 是规划时的位姿方差（每轴）；如 _at25 是 k = 2.5。主系统原来的 t11a.plan 是容差 0.15 加平手项。
+REACH_LO, REACH_HI = t11a.PLAN_REACH, t10.REACH
+
+
 def diag_base(arm: str) -> str:
-    for t in DIAG_TOKENS:
+    for t in DIAG_TOKENS + ("_r40t",):
         arm = arm.replace(t, "")
-    return arm
+    return re.sub(r"_at\d+", "", arm)
+
+
+def plan_tol(a, goal, field, pillars, pred, reach, tie=True):
+    """同 t11a.plan，到达容差换成参数 reach；tie=False 时去掉 0.01 × 直线距离的平手项（reach = 0.4 时即 t10.plan）。"""
+    best, best_score = None, math.inf
+    fallback, fallback_clear = (0.0, 0.0), -math.inf
+    for h, s in t10.CANDS:
+        step = np.array([math.cos(h), math.sin(h)]) * s
+        traj = a[None] + np.arange(1, t10.H + 1)[:, None] * step[None]
+        ok = all(t10.free_point(q, pillars) for q in traj)
+        clear = float(np.linalg.norm(traj[:, None, :] - pred, axis=-1).min()) if pred.shape[1] else math.inf
+        if ok and clear > fallback_clear:
+            fallback, fallback_clear = (h, s), clear
+        if not ok or clear < t10.SAFE:
+            continue
+        rch = np.flatnonzero(np.linalg.norm(traj - goal, axis=-1) < reach)
+        score = -1e3 + rch[0] if len(rch) else t10.map_dist(field, traj[-1], goal) + (
+            0.01 * float(np.linalg.norm(traj[-1] - goal)) if tie else 0.0)
+        if score < best_score:
+            best, best_score = (h, s), score
+    return best if best is not None else fallback
 # 放大计划 A3-c：视觉柱子的建图（_vpm）。新柱子先待定，看到 CONFIRM_P 次才转正，待定的不参与位姿修正和规划，
 # 连续 DROP_P 步没再看到就删；新柱子只从 NEW_RANGE 内的检测建，NEW_RANGE–POSE_RANGE 的检测只用来修正和细化；
 # 关联上之后按方差加权细化柱子位置。
@@ -441,6 +469,10 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     pl = "_pl" in arm                                     # 修复 R1-c：规划用 t10.plan
     nn = "_nn" in arm                                     # 修复 R1-c：真实移动不加执行噪声
     eq = "_eq" in arm                                     # 修复 R1-c：与 run_struct 对齐随机数流
+    r40t = "_r40t" in arm                                 # 修复 R2：到达容差固定 0.4，保留平手项
+    mk = re.search(r"_at(\d+)", arm)                      # 修复 R2：到达容差随位姿方差调整
+    at_k = int(mk.group(1)) / 10 if mk else None
+    rec["pose_cal"] = []                                  # 修复 R2：离目标（估计）1.5 米内的 (估计离目标, 位姿误差, √P)
     if eq and not (tp and km):
         raise ValueError("_eq 只能与 _tp、_km 同用")
     kf = "_kf" in arm                                     # 放大计划 A3-f：位姿与柱子的联合卡尔曼滤波
@@ -668,7 +700,14 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
         key = (len(used_map), tuple(round(v, 1) for m in used_map for v in m[:2]))
         if key != field_key:
             field, field_key = t10.distance_field(goal, pillars), key
-        h, s = (t10.plan if pl else t11a.plan)(a_est, goal, field, pillars, pred)
+        if np.linalg.norm(a_est - goal) < 1.5:
+            rec["pose_cal"].append((float(np.linalg.norm(a_est - goal)), float(np.linalg.norm(a_est - a_true)), float(math.sqrt(P))))
+        if at_k is not None:
+            h, s = plan_tol(a_est, goal, field, pillars, pred, min(REACH_HI, max(REACH_LO, REACH_HI - at_k * math.sqrt(P))))
+        elif r40t:
+            h, s = plan_tol(a_est, goal, field, pillars, pred, REACH_HI)
+        else:
+            h, s = (t10.plan if pl else t11a.plan)(a_est, goal, field, pillars, pred)
         ego_disp = np.zeros(2)
         if s > 0:
             heading = h
@@ -715,6 +754,14 @@ def summarize(res, sec):
     v["by_age"] = {k: {"median": med(g), "frac": len(g) / len(trk)} for k, g in groups.items()}
     if res[0][1].get("pose_err"):
         v["pose_err_mean"] = float(np.mean([x for r in res for x in r[1]["pose_err"]]))
+    pc = np.array([x for r in res for x in r[1].get("pose_cal", [])]).reshape(-1, 3)
+    if len(pc):                                              # 修复 R2：目标附近的位姿误差与 √P
+        z = pc[:, 1] / np.maximum(pc[:, 2], 1e-9)
+        v["pose_cal"] = {"n": int(len(pc)), "err_median": float(np.median(pc[:, 1])), "err_p90": float(np.percentile(pc[:, 1], 90)),
+                         "err_p99": float(np.percentile(pc[:, 1], 99)), "sqrtP_median": float(np.median(pc[:, 2])),
+                         "z_median": float(np.median(z)), "z_p90": float(np.percentile(z, 90)), "z_p99": float(np.percentile(z, 99)),
+                         **{f"exceed_k{k}": float(np.mean(pc[:, 1] > np.minimum(REACH_HI - REACH_LO, k * pc[:, 2])))
+                            for k in (1.5, 2.0, 2.5, 3.0)}}
     nd = sum(r[1].get("n_det", 0) for r in res)
     if nd:
         v["vel_read_frac"] = sum(r[1]["n_vel"] for r in res) / max(nd, 1)
@@ -790,7 +837,7 @@ def main() -> int:
     ap.add_argument("--pdir", default=None, help="视觉柱子检测的目录（T5 下，放大计划 A3），带 _vp 的臂用")
     ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
     ap.add_argument("--freeze", type=Path, default=None, help="阶段 B final：冻结记录，核对不一致就不跑")
-    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1"), default="t11e",
+    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2"), default="t11e",
                     help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
     ap.add_argument("--diagnostic-allow-unpassed-readout", action="store_true",
                     help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
@@ -823,7 +870,8 @@ def main() -> int:
              "a3c": lambda i: setup_episode(i, A3C_NS, 20261128),
              "b-dev": lambda i: setup_episode(i, B_DEV_NS, 20261126),
              "b-final": lambda i: setup_episode(i, B_FINAL_NS, 20261127),
-             "r1": lambda i: setup_episode(i, R1_NS, 20261129)}[args.episodes_from]
+             "r1": lambda i: setup_episode(i, R1_NS, 20261129),
+             "r2": lambda i: setup_episode(i, R2_NS, 20261130)}[args.episodes_from]
     if args.episodes_from == "b-final":                    # 登记段：先核对冻结，再生成 final 回合
         if args.freeze is None:
             raise RuntimeError("b-final 只能带 --freeze 跑")
@@ -874,7 +922,7 @@ def main() -> int:
             raise RuntimeError(f"{args.pdir} 各种子的柱子解码参数不同")
         A3.PIL_THR, A3.PCL_R, A3.PCL_MIN, A3.FALLBACK = dec["thr"], dec["cluster_r"], dec["cluster_min"], dec["fallback"]
     ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS, "a3c": A3C_NS, "b-dev": B_DEV_NS,
-          "b-final": B_FINAL_NS, "r1": R1_NS}[args.episodes_from]
+          "b-final": B_FINAL_NS, "r1": R1_NS, "r2": R2_NS}[args.episodes_from]
     log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
     t11d2_ref = {r["seed"]: r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"]}
