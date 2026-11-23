@@ -64,6 +64,14 @@ T11G3_NS = "dirchk-t11g3-eval"
 A3_NS = "dirchk-a3-eval"
 B_DEV_NS, B_FINAL_NS = "dirchk-b-dev", "dirchk-b-final"
 A3C_NS = "dirchk-a3c-eval"
+R1_NS = "dirchk-r1-eval"                                 # 修复 R1：拆 struct90m − full_gc 的诊断回合（BOARD「修复 R1 细化」）
+DIAG_TOKENS = ("_tp", "_ms", "_km", "_r7")               # 诊断记号，可叠加；去掉后才是定位上限臂（PMODE）的名字
+
+
+def diag_base(arm: str) -> str:
+    for t in DIAG_TOKENS:
+        arm = arm.replace(t, "")
+    return arm
 # 放大计划 A3-c：视觉柱子的建图（_vpm）。新柱子先待定，看到 CONFIRM_P 次才转正，待定的不参与位姿修正和规划，
 # 连续 DROP_P 步没再看到就删；新柱子只从 NEW_RANGE 内的检测建，NEW_RANGE–POSE_RANGE 的检测只用来修正和细化；
 # 关联上之后按方差加权细化柱子位置。
@@ -424,7 +432,9 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     heading = math.atan2(goal[1] - start[1], goal[0] - start[0])
     est_map: list[list] = []
     sig_c, sig_s = sig_table
-    tp = arm.endswith("_tp")                              # 放大计划 A2：每步把估计位姿换成真值位姿（诊断）
+    tp = "_tp" in arm                                     # 放大计划 A2：每步把估计位姿换成真值位姿（诊断）
+    km = "_km" in arm                                     # 修复 R1：规划和跟踪器用已知的全部柱子（位姿修正仍用自建地图）
+    r7 = "_r7" in arm                                     # 修复 R1：跟踪区域换成 struct90m 的 7 米
     kf = "_kf" in arm                                     # 放大计划 A3-f：位姿与柱子的联合卡尔曼滤波
     kfp = "_kfp" in arm                                   # 放大计划 A3-g：待定柱子也当障碍进规划（不参与位姿修正）
     s90 = "_s90" in arm                                   # 放大计划 A3-g 对照：结构化柱子观测只给相机的 90° 视野、5.5 米以内
@@ -443,7 +453,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             if vpnf and len(spc) >= 2 and r > spc[-1]:            # A3-e：超出拟合范围按最后两档线性外推
                 return float(sps[-1] + (sps[-1] - sps[-2]) / (spc[-1] - spc[-2]) * (r - spc[-1]))
             return float(np.interp(r, spc, sps))
-    pmode = PMODE.get(arm[:-3] if tp else arm)
+    pmode = PMODE.get(diag_base(arm))
     if pmode == "p50":
         sig_s = np.maximum(W.SIGMA, 0.5 * np.asarray(sig_s))
     elif pmode in ("pstruct", "detstruct"):
@@ -458,7 +468,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     sigma_fn = lambda r: float(math.sqrt(np.interp(r, sig_c, sig_s) ** 2 + pose_var[0]))  # noqa: E731
     shift = t5.SHIFT_ALL if arm.endswith("_shift") else None
     if vel:
-        tracker = ManagedTrackerV(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["vism"])
+        tracker = ManagedTrackerV(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["struct90m" if r7 else "vism"])
         vc, vs = sigv_table
         sigv_fn = lambda r: float(math.sqrt(np.interp(r, vc, vs) ** 2 + (t11a.MOTION_SIGMA / W.DT) ** 2))  # noqa: E731
         if use4:
@@ -470,7 +480,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
         else:
             det = VelDetector(pnet, vnet, shift, calib)
     else:
-        tracker = t11c2b.ManagedTracker(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["vism"])
+        tracker = t11c2b.ManagedTracker(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["struct90m" if r7 else "vism"])
         det = (GDetector(pnet, g["net"], shift, g["cal"], TG3.raw_Gc if gcl else TG.raw_G, g.get("pilnet") if vp else None) if gmode
                else t11c2.VisualDetector(pnet, shift, calib))
     field, field_key = None, None
@@ -609,6 +619,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                 used_map = used_map + [[m[0], m[1], m[2]] for m in k_tent]
         else:
             used_map = [m for m in est_map if m[5]] if vpm and "_vpnp" not in arm else est_map   # _vpnp：待定的也进规划
+        if km:                                            # 修复 R1：已知地图，只换规划与跟踪器用的柱子
+            used_map = [list(c) for c in true_pil]
         pillars = tuple((m[0], m[1], m[2]) for m in used_map)
         tracker.pillars = t11a.pad_pillars(pillars)
         pose_var[0] = P
@@ -768,7 +780,7 @@ def main() -> int:
     ap.add_argument("--pdir", default=None, help="视觉柱子检测的目录（T5 下，放大计划 A3），带 _vp 的臂用")
     ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
     ap.add_argument("--freeze", type=Path, default=None, help="阶段 B final：冻结记录，核对不一致就不跑")
-    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final"), default="t11e",
+    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1"), default="t11e",
                     help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
     ap.add_argument("--diagnostic-allow-unpassed-readout", action="store_true",
                     help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
@@ -791,7 +803,7 @@ def main() -> int:
     t0 = time.time()
     safe0 = t10.SAFE
     arms = args.arms.split(",")
-    if any(a in PMODE for a in arms) and args.episodes_from != "t11d2":
+    if any(diag_base(a) in PMODE for a in arms) and args.episodes_from not in ("t11d2", "r1"):
         raise RuntimeError("定位上限臂只在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
     if args.diagnostic_allow_unpassed_readout and args.episodes_from != "t11d2":
         raise RuntimeError("读出没过判据时只能在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
@@ -800,7 +812,8 @@ def main() -> int:
              "a3": lambda i: setup_episode(i, A3_NS, 20261125),
              "a3c": lambda i: setup_episode(i, A3C_NS, 20261128),
              "b-dev": lambda i: setup_episode(i, B_DEV_NS, 20261126),
-             "b-final": lambda i: setup_episode(i, B_FINAL_NS, 20261127)}[args.episodes_from]
+             "b-final": lambda i: setup_episode(i, B_FINAL_NS, 20261127),
+             "r1": lambda i: setup_episode(i, R1_NS, 20261129)}[args.episodes_from]
     if args.episodes_from == "b-final":                    # 登记段：先核对冻结，再生成 final 回合
         if args.freeze is None:
             raise RuntimeError("b-final 只能带 --freeze 跑")
@@ -962,7 +975,7 @@ def main() -> int:
                     res = [run_struct(ep, s, g, m_sim, np.random.default_rng([seed, i, 12]), cfm)
                            for i, (ep, s, g) in enumerate(episodes)]
                 else:
-                    model = Mo.bounce if arm.endswith("_prior") else m_self
+                    model = Mo.bounce if arm.endswith("_prior") else (m_sim if "_ms" in arm else m_self)   # _ms：修复 R1
                     cfm = {"learned": m_self, "prior": Mo.bounce} if arm in CF_ARMS else None
                     res = [run_full(arm, ep, s, g, model, pnet, vnet, np.random.default_rng([seed, i, 13]), calib, (sc, ss),
                                     sv_table, cfm, v4, gpack) for i, (ep, s, g) in enumerate(episodes)]
