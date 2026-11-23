@@ -1,0 +1,388 @@
+===== PREREG r0 to r1 item 3 =====
+- **r0 → r1 改了什么：**
+  1. 主臂定为 full_gc，见 §2；
+  2. §5、§6 填入 dev 段的结果；
+  3. **G3 去掉「配对胜负至少 2 比 1」，改为只报告。** 这是看了 dev 结果之后把门放宽，请复核者一并评估。
+     - **理由：** 三批互不重叠的回合上，主臂 − full 分别是 +0.127（T11g-3）、+0.087（T11d-2 的回合，A2）、+0.037（dev），平均约 +0.08；
+     - **2 比 1 这一条过不了：** 增益 0.07–0.08 时，配对胜负比在 1.9–2.0 上下，final 上大约只有一半的把握；
+     - **它是多余的：** 它是探索段沿用的粗略符号检验，与「按回合整簇重抽样的区间下界 > 0」检验的是同一件事；
+     - 保留的部分：点估计 ≥ 0.05，且区间下界 > 0；
+     - 其余三条门不变。
+===== PREREG gates =====
+**判定方法：**
+- 每条门都看三个种子、全部 final 回合上的成功率；
+- **区间：** 按回合整簇重抽样的 95% 百分位区间，4000 次，随机种子 0。簇是回合：三个种子跑的是同一批回合，彼此不独立；
+- **配对胜负：** 同一种子、同一回合上，A 成功而 B 不成功算 A 胜；
+- 实现：`reports/V9-DIRECTION-CHECK/B-I2R/judge_b.py`。
+
+| 编号 | 主张 | 门 |
+|---|---|---|
+| G1 | 去掉真值依赖后，合跑仍接近结构化参照 | 主臂 / struct90m ≥ 0.85 |
+| G2 | 换外观不掉 | 主臂_shift / 主臂 ≥ 0.95 |
+| G3 | 盘心回归加投票聚类的检测，胜过 T11d-2 的检测 | 主臂 − full ≥ 0.05，且区间下界 > 0；配对胜负只报告 |
+| G4 | 近处速度更准 | 3 米内速度误差（各种子中位数的平均）：主臂 / full ≤ 0.75 |
+
+===== PREREG truth =====
+## 3. 真值依赖清单
+
+**主臂部署时仍保留的：**
+- 朝向已知，相当于指南针；
+- 起点就是地图原点；
+- 场地大小已知；
+- **训练用到的模拟器信息：**
+  - 检测器、定位网络、柱子网络的训练标签来自模拟器渲染，即「教师 = 模拟器」；
+  - 动力学的自监督标签，离线数据来自 S4 智能体的结构化检测，这是阶段 A4，推迟了；
+- **结构化柱子观测：** 按 S4 世界的 180° 视野、7 米给出柱心（加 0.05 噪声）和真实半径。去掉它要先加宽视野，见放大计划 C3 与方向验证板 A3-g。
+===== judge_b gates =====
+N_BOOT, BOOT_SEED = 4000, 0
+
+
+def succ_matrix(runs, arm):
+    """[种子, 回合] 的 0/1 成功矩阵。"""
+    return np.array([[o == "success" for o in r[arm]["outcomes"]] for r in runs], float)
+
+
+def paired(runs, a, b):
+    w = l = 0
+    for r in runs:
+        for x, y in zip(r[a]["outcomes"], r[b]["outcomes"]):
+            w += x == "success" and y != "success"; l += x != "success" and y == "success"
+    return w, l
+
+
+def boot(stat, mats, n_ep):
+    rng = np.random.default_rng(BOOT_SEED)
+    vals = []
+    for _ in range(N_BOOT):
+        idx = rng.integers(0, n_ep, n_ep)
+        vals.append(stat({k: m[:, idx] for k, m in mats.items()}))
+    lo, hi = np.percentile(vals, [2.5, 97.5])
+    return float(lo), float(hi)
+
+
+def judge(res: dict, main: str) -> dict:
+    runs = res["runs"]
+    sh, pr = main + "_shift", main + "_prior"
+    arms = [a for a in ("struct90m", "full", main, sh, pr, "oracle") if a in runs[0]]
+    mats = {a: succ_matrix(runs, a) for a in arms}
+    n_ep = mats[main].shape[1]
+    if any(m.shape != mats[main].shape for m in mats.values()):
+        raise RuntimeError("各臂的回合数不一致")
+    s = {a: float(m.mean()) for a, m in mats.items()}
+    ve = {a: float(np.mean([r[a]["near_vel_err_median"] for r in runs])) for a in ("full", main)}
+    v = {"n_seeds": len(runs), "n_episodes": n_ep, "success": s, "vel_err": ve, "gates": {}, "report": {}}
+    g = v["gates"]
+    g["G1_ratio_struct"] = {"value": s[main] / s["struct90m"], "ci": boot(lambda m: m[main].mean() / m["struct90m"].mean(), mats, n_ep),
+                            "threshold": 0.85}
+    g["G1_ratio_struct"]["pass"] = bool(g["G1_ratio_struct"]["value"] >= 0.85)
+    g["G2_ratio_shift"] = {"value": s[sh] / s[main], "ci": boot(lambda m: m[sh].mean() / m[main].mean(), mats, n_ep), "threshold": 0.95}
+    g["G2_ratio_shift"]["pass"] = bool(g["G2_ratio_shift"]["value"] >= 0.95)
+    w, l = paired(runs, main, "full")
+    g["G3_gain_vs_full"] = {"value": s[main] - s["full"], "ci": boot(lambda m: m[main].mean() - m["full"].mean(), mats, n_ep),
+                            "paired": [w, l], "threshold": 0.05}
+    x = g["G3_gain_vs_full"]
+    x["pass"] = bool(x["value"] >= 0.05 and x["ci"][0] > 0)          # r1：配对胜负只报告，不设门
+    g["G4_vel_ratio"] = {"value": ve[main] / ve["full"], "threshold": 0.75}
+    g["G4_vel_ratio"]["pass"] = bool(g["G4_vel_ratio"]["value"] <= 0.75)
+===== b_freeze LAZY and artifacts =====
+LAZY = ("ainerzero.v9.experiments.s5.student",)           # 只在函数里导入的模块
+SEEDS = (0, 1, 2)
+
+
+def _sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def code_manifest() -> dict:
+    for d in (DC / "T10", DC / "T5"):
+        if str(d) not in sys.path:
+            sys.path.insert(0, str(d))
+    importlib.import_module("t11e2")
+    for m in LAZY:
+        importlib.import_module(m)
+    files = set()
+    for mod in list(sys.modules.values()):
+        f = getattr(mod, "__file__", None)
+        if not f:
+            continue
+        p = Path(f).resolve()
+        if p.suffix == ".py" and (str(p).startswith(str(ROOT / "src")) or str(p).startswith(str(DC))):
+            files.add(p)
+    rows = {str(p.relative_to(ROOT)): _sha(p) for p in sorted(files)}
+    combined = hashlib.sha256("".join(f"{k}:{v}\n" for k, v in rows.items()).encode()).hexdigest()
+    return {"files": rows, "combined_sha256": combined}
+
+
+def artifacts(main_arm: str) -> dict:
+    out = {}
+    for s in SEEDS:
+        out[f"T5/t11c1b/ckpt/detb-s{s}.safetensors"] = None
+        out[f"T5/t11g-b/ckpt/detg-s{s}.safetensors"] = None
+        if "_vp" in main_arm:
+            out[f"T5/a3-pillar/ckpt/detp-s{s}.safetensors"] = None
+    for j in ("T5/t11c1c/results.json", "T5/t11g-b/results.json", "T5/t11g3/results.json", "T5/t11e1b/results.json",
+              "T10/t11d2/results.json"):
+        out[j] = None
+    if "_vp" in main_arm:
+        out["T5/a3-pillar/results.json"] = None
+    return {k: _sha(DC / k) for k in out}
+===== run_b guards =====
+#!/bin/bash
+# 放大计划阶段 B 的 final 运行（预登记 reports/V9-DIRECTION-CHECK/B-I2R/PREREG.md，冻结记录 FREEZE.json）。
+# 守卫：
+#   1. b_freeze.py check：代码清单（传递闭包）、权重与结果文件、预登记稿、MLX 版本都要与冻结记录一致，否则不跑；
+#      t11e2.py 在生成 final 回合之前还会再核对一次；
+#   2. 输出目录已有 results.json 就不跑（不覆盖）；
+#   3. Preview 在运行就不跑（会触发 GPU 复位）；
+#   4. 总时长上限取 FREEZE.json 的 budget.cap_total_sec，超时就杀掉并记账；
+#   5. m0-worker 锁忙（退出码 75）就等 30 秒重试，等待时间不计入预算。
+# 用法：caffeinate -i bash reports/V9-DIRECTION-CHECK/B-I2R/run_b.sh
+set -u
+cd "$(dirname "$0")/../../.."
+PY=${B_PY:-.venv/bin/python}
+D=reports/V9-DIRECTION-CHECK/B-I2R
+FREEZE=$D/FREEZE.json
+OUT=$D/final
+LEDGER=$D/ledger.txt
+[ -f $FREEZE ] || { echo "没有冻结记录 $FREEZE"; exit 2; }
+$PY $D/b_freeze.py check --freeze $FREEZE || exit 1
+if [ -f $OUT/results.json ]; then echo "$OUT 已有结果，不覆盖" | tee -a $LEDGER; exit 5; fi
+if pgrep -x Preview > /dev/null; then echo "Preview 在运行，先关掉"; exit 3; fi
+read -r MAIN CAP <<< "$($PY -c "import json; f=json.load(open('$FREEZE')); print(f['main_arm'], int(f['budget']['cap_total_sec']))")"
+PDIR=""
+case $MAIN in *_vp*) PDIR="--pdir a3-pillar";; esac
+ARMS="oracle,struct90m,full,$MAIN,${MAIN}_shift,${MAIN}_prior"
+echo "$(date -u +%FT%TZ) 开始 final：主臂 $MAIN，臂 $ARMS，上限 ${CAP}s" | tee -a $LEDGER
+while true; do
+  start=$(date +%s)
+  $PY reports/V9-DIRECTION-CHECK/T10/t11e2.py --out $OUT --arms $ARMS --gdir t11g-b $PDIR --episodes-from b-final \
+    --episodes 300 --freeze $FREEZE > $D/final.stdout 2>&1 &
+  pid=$!
+  killed=0
+  while kill -0 $pid 2> /dev/null; do
+    sleep 10
+    if [ $(( $(date +%s) - start )) -gt $CAP ]; then kill $pid; killed=1; break; fi
+  done
+  wait $pid; rc=$?
+  el=$(( $(date +%s) - start ))
+  if [ $rc -eq 75 ] && [ $killed -eq 0 ]; then echo "$(date -u +%FT%TZ) 锁忙，30 秒后重试" | tee -a $LEDGER; sleep 30; continue; fi
+  echo "$(date -u +%FT%TZ) final exit=$rc 用时 ${el}s$([ $killed -eq 1 ] && echo '（超过上限，已停止）')" | tee -a $LEDGER
+  break
+done
+[ $killed -eq 1 ] && exit 4
+[ $rc -eq 0 ] || exit $rc
+$PY $D/judge_b.py --results $OUT/results.json --main $MAIN --out $OUT/verdict.json | tee $OUT/judge.txt
+===== t11e2 freeze before episodes =====
+    fh = open(t10.LOCK, "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("m0-worker.lock 忙，退出", flush=True)
+        return 75
+    out = args.out if args.out.is_absolute() else t10.ROOT / args.out
+    out.mkdir(parents=True, exist_ok=True)
+    logf = open(out / "log.txt", "w")
+
+    def log(msg):
+        print(msg, flush=True)
+        logf.write(msg + "\n")
+        logf.flush()
+
+    t0 = time.time()
+    safe0 = t10.SAFE
+    arms = args.arms.split(",")
+    if any(a in PMODE for a in arms) and args.episodes_from != "t11d2":
+        raise RuntimeError("定位上限臂只在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
+    if args.diagnostic_allow_unpassed_readout and args.episodes_from != "t11d2":
+        raise RuntimeError("读出没过判据时只能在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
+    setup = {"t11e": setup_episode, "t11d2": t11d2.setup_episode,
+             "t11g3": lambda i: setup_episode(i, T11G3_NS, 20261124),
+             "a3": lambda i: setup_episode(i, A3_NS, 20261125),
+             "a3c": lambda i: setup_episode(i, A3C_NS, 20261128),
+             "b-dev": lambda i: setup_episode(i, B_DEV_NS, 20261126),
+             "b-final": lambda i: setup_episode(i, B_FINAL_NS, 20261127)}[args.episodes_from]
+    if args.episodes_from == "b-final":                    # 登记段：先核对冻结，再生成 final 回合
+        if args.freeze is None:
+            raise RuntimeError("b-final 只能带 --freeze 跑")
+        sys.path.insert(0, str(HERE.parent / "B-I2R"))
+        import b_freeze
+        bad = b_freeze.check(args.freeze if args.freeze.is_absolute() else t10.ROOT / args.freeze)
+        if bad:
+            raise RuntimeError("冻结不一致：" + "；".join(bad))
+        log("[冻结] 一致")
+    if args.episodes_from in ("b-dev", "b-final") and args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError("阶段 B 不允许诊断开关")
+    episodes = [setup(i) for i in range(args.episodes)]
+===== t11e2 oracle SAFE =====
+        for arm in arms:
+            ta = time.time()
+            t10.SAFE = SAFE_MAIN
+            try:
+                if arm == "oracle":                        # 完美假臂：真值未来位置、真位姿、已知地图（T10 的 oracle）
+                    res = [(o["outcome"], {"near": 0, "trk": [], "cf": []}, None)
+                           for o in (t10.run_episode("oracle", ep, s, g, m_self, np.random.default_rng([seed, i, 14]))
+                                     for i, (ep, s, g) in enumerate(episodes))]
+                elif arm == "struct90m":
+                    cfm = {"learned": m_sim, "prior": Mo.bounce}
+                    res = [run_struct(ep, s, g, m_sim, np.random.default_rng([seed, i, 12]), cfm)
+                           for i, (ep, s, g) in enumerate(episodes)]
+                else:
+                    model = Mo.bounce if arm.endswith("_prior") else m_self
+                    cfm = {"learned": m_self, "prior": Mo.bounce} if arm in CF_ARMS else None
+                    res = [run_full(arm, ep, s, g, model, pnet, vnet, np.random.default_rng([seed, i, 13]), calib, (sc, ss),
+                                    sv_table, cfm, v4, gpack) for i, (ep, s, g) in enumerate(episodes)]
+            finally:
+                t10.SAFE = safe0
+===== t11e2 arm flags and counters =====
+    vel = "_v" in arm.replace("_vp", "")                 # _vp（视觉柱子）不是速度读出
+    use4 = "_v4" in arm
+    rec = {"near": 0, "trk": [], "cf": [], "pose_err": [], "n_det": 0, "n_vel": 0, "vel_read_err": [],
+           "n_vel4": 0, "vel_read_err4": [], "det_err": [], "blocked": 0, "n_pose_fix": 0}
+    last_h = None
+    true_pil = ep.pillars
+    a_true = start.copy()
+    a_est, P = start.copy(), 0.0
+    heading = math.atan2(goal[1] - start[1], goal[0] - start[0])
+    est_map: list[list] = []
+    sig_c, sig_s = sig_table
+    tp = arm.endswith("_tp")                              # 放大计划 A2：每步把估计位姿换成真值位姿（诊断）
+    kf = "_kf" in arm                                     # 放大计划 A3-f：位姿与柱子的联合卡尔曼滤波
+    kfp = "_kfp" in arm                                   # 放大计划 A3-g：待定柱子也当障碍进规划（不参与位姿修正）
+    s90 = "_s90" in arm                                   # 放大计划 A3-g 对照：结构化柱子观测只给相机的 90° 视野、5.5 米以内
+    vp = "_vp" in arm or kf                               # 放大计划 A3：柱子观测换成视觉检测
+    if kf:
+        KX, KS = start.astype(float).copy(), np.zeros((2, 2))   # 状态：位姿，再接各转正柱子的位置
+        k_rad, k_tent = [], []                                # 转正柱子的半径与次数；待定 [x, y, 半径, 次数, 最后一步, 漏看]
+    vpnf = "_vpnf" in arm                                 # 放大计划 A3-e
+    vpn = "_vpn" in arm                                   # 放大计划 A3-d（_vpnf 也算）
+    vpm = "_vpm" in arm or vpn                            # 放大计划 A3-c：视觉柱子加待定、细化、限距
+    if vp:
+        spc, sps = g["sig_p"]
+        spc, sps = np.asarray(spc, float), np.asarray(sps, float)
+
+        def sp_fn(r):
+            if vpnf and len(spc) >= 2 and r > spc[-1]:            # A3-e：超出拟合范围按最后两档线性外推
+                return float(sps[-1] + (sps[-1] - sps[-2]) / (spc[-1] - spc[-2]) * (r - spc[-1]))
+            return float(np.interp(r, spc, sps))
+    pmode = PMODE.get(arm[:-3] if tp else arm)
+    if pmode == "p50":
+        sig_s = np.maximum(W.SIGMA, 0.5 * np.asarray(sig_s))
+    elif pmode in ("pstruct", "detstruct"):
+        sig_c, sig_s = np.array([0.0, 1.0]), np.array([W.SIGMA, W.SIGMA])
+    gmode = "_g" in arm
+    if gmode:
+        gcl = "_gc" in arm                                   # g = {"net", "cal", "sig": {"mean", "cluster"}}
+        sig_c, sig_s = g["sig"]["cluster" if gcl else "mean"]
+        if "_sig" in arm:                                    # T11g-3 诊断：σ(r) 整体放大，如 full_g_sig2
+            sig_s = np.asarray(sig_s) * float(arm.split("_sig")[1].split("_")[0])
+    pose_var = [0.0]
+    sigma_fn = lambda r: float(math.sqrt(np.interp(r, sig_c, sig_s) ** 2 + pose_var[0]))  # noqa: E731
+    shift = t5.SHIFT_ALL if arm.endswith("_shift") else None
+    if vel:
+        tracker = ManagedTrackerV(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["vism"])
+        vc, vs = sigv_table
+        sigv_fn = lambda r: float(math.sqrt(np.interp(r, vc, vs) ** 2 + (t11a.MOTION_SIGMA / W.DT) ** 2))  # noqa: E731
+        if use4:
+            vnet4, mode4, (vc4, vs4) = v4
+            det = VelDetector4(pnet, vnet, vnet4, mode4, shift, calib)
+            k4 = 3 if mode4 == "v3" else 1                     # 3 步位移的里程计噪声：σ·√3 /(3·DT)
+            sigv4_fn = lambda r: float(math.sqrt(np.interp(r, vc4, vs4) ** 2  # noqa: E731
+                                                 + (t11a.MOTION_SIGMA * math.sqrt(k4) / (k4 * W.DT)) ** 2))
+        else:
+            det = VelDetector(pnet, vnet, shift, calib)
+    else:
+        tracker = t11c2b.ManagedTracker(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["vism"])
+        det = (GDetector(pnet, g["net"], shift, g["cal"], TG3.raw_Gc if gcl else TG.raw_G, g.get("pilnet") if vp else None) if gmode
+               else t11c2.VisualDetector(pnet, shift, calib))
+===== t11e2 blocked and map_stats =====
+        for k in (() if vp else t11a.visible_pillars(a_true, heading, true_pil)):
+            if s90:
+                d_ = np.array(true_pil[k][:2]) - a_true
+                if abs(E.wrap(math.atan2(d_[1], d_[0]) - heading)) > math.pi / 4 or np.hypot(*d_) > POSE_RANGE:
+                    continue
+            if rng.random() < W.P_MISS:
+                continue
+            cx, cy, r = true_pil[k]
+            rel = np.array([cx, cy]) - a_true + rng.normal(0, t11a.OBS_SIGMA, 2)
+            guess = a_est + rel
+            j = min(range(len(est_map)), key=lambda i: np.hypot(*(np.array(est_map[i][:2]) - guess)), default=None)
+            if j is not None and np.hypot(*(np.array(est_map[j][:2]) - guess)) < t11a.ASSOC:
+                rec["n_pose_fix"] += 1
+                a_obs = np.array(est_map[j][:2]) - rel
+                Rv = t11a.OBS_SIGMA ** 2 + est_map[j][3]
+                a_est = (a_est * Rv + a_obs * P) / (P + Rv) if P + Rv > 0 else a_est
+                P = P * Rv / (P + Rv)
+            else:
+                est_map.append([guess[0], guess[1], r, P + t11a.OBS_SIGMA ** 2])
+        ego_disp = np.zeros(2)
+        if s > 0:
+            heading = h
+            cmd = np.array([math.cos(h), math.sin(h)]) * s
+            ego_disp = cmd
+            a_est = a_est + cmd
+            if kf:
+                KX[:2] += cmd
+                KS[:2, :2] += t11a.MOTION_SIGMA ** 2 * np.eye(2)
+            P += t11a.MOTION_SIGMA ** 2
+            new_true = a_true + cmd + rng.normal(0, t11a.MOTION_SIGMA, 2)
+            if t10.free_point(new_true, true_pil):
+                a_true = new_true
+            else:
+                rec["blocked"] += 1                          # 被真柱子挡住，真实位置没动，估计位置照走
+        rec["pose_err"].append(float(np.linalg.norm(a_est - a_true)))
+        dn = np.linalg.norm(ep.steps[t + 1].positions - a_true, axis=-1)
+        if dn.min() < t10.HIT:
+            rec["map"] = map_stats(used_map, true_pil)
+            return "collision", rec, int(np.argmin(dn)) in prev_near
+        if np.linalg.norm(a_true - goal) < t10.REACH:
+            rec["map"] = map_stats(used_map, true_pil)
+            return "success", rec, None
+    rec["map"] = map_stats(used_map, true_pil)
+===== load_weights paths =====
+        ck = HERE.parent / "T5" / "t11c1b" / "ckpt" / f"detb-s{seed}.safetensors"
+        vck = HERE.parent / "T5" / args.vdir / "ckpt" / f"detv-s{seed}.safetensors"
+        pnet = t11c1b.make_net(seed); pnet.load_weights(str(ck))
+        vrow = next(r for r in v_runs["runs"] if r["seed"] == seed)
+        if vrow.get("head") == 9:                         # T11e-1c：带不确定性通道，读数按它加权
+            import t11e1c as C
+            vnet = C.make_vnet9(seed, ck); vnet.load_weights(str(vck))
+            E.readout = C.readout9
+        else:
+            vnet = E.make_vnet(seed, ck); vnet.load_weights(str(vck))
+        cal = next(r["calibration"] for r in cal_runs if r["seed"] == seed)
+        calib = (np.array(cal["centers"]), np.array(cal["offsets"]))
+        sc, ss, n_pairs = t11c2b.fit_sigma(pnet, calib, (fr, ag, ps, vs))
+        sc_ = vrow.get("scales", {"dr": 0.05, "db": 0.03})       # T11e-1 的缩放是 0.05 / 0.03，T11e-1b 记在结果里
+        E.DR_SCALE, E.DB_SCALE = sc_["dr"], sc_["db"]
+        if hashlib.sha256(vck.read_bytes()).hexdigest() != vrow["vnet_sha256"]:
+            raise RuntimeError(f"detv-s{seed} 与 {args.vdir} 登记的哈希不一致")
+===== dev log gates and timing =====
+2:[s0] 模型、σ(r)、σ_v(r) 就绪；305s
+3:[s0 复现] 抄写的 full 循环在 T11d-2 前 20 回合上 逐回合相同
+10:[s1] 模型、σ(r)、σ_v(r) 就绪；306s
+17:[s2] 模型、σ(r)、σ_v(r) 就绪；306s
+24:[对比] full_gc − full = +0.037（配对 39 比 28）
+25:[对比] full_gc − full_gc_prior = -0.020（配对 19 比 25）
+26:[对比] full_gc_shift − full_gc = +0.010（配对 33 比 30）
+27:[对比] struct90m − full_gc = +0.057（配对 35 比 18）
+28:[T11g-3 回路 判定] full_gc − full = +0.037（配对 39 比 28）；full_gc_shift / full_gc = 1.013；速度误差比 0.489；full_gc / struct90m = 0.933 → 不成立
+29:[done] 3132s
+===== verdict G3 =====
+  "G3_gain_vs_full": {
+   "value": 0.036666666666666625,
+   "ci": [
+    -0.019999999999999907,
+    0.09333333333333327
+   ],
+   "paired": [
+    39,
+    28
+   ],
+   "threshold": 0.05,
+   "pass": false
+  },
+  "G4_vel_ratio": {
+   "value": 0.48869222850970107,
+   "threshold": 0.75,
+   "pass": true
+  }
