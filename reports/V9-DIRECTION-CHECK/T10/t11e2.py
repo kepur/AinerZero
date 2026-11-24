@@ -148,6 +148,54 @@ def audit_tracks(tracker, tm, a, heading, rec):
     return m
 
 
+# 修复 R5-c 诊断（多余的跟踪怎么分出来）：FEAT 为真时（含 AUDIT），每步规划前每条已确认跟踪记一行 FEAT_COLS，只记录、不耗随机数。
+# 跟踪的编号挂在出生步上：Tag 是 int 的子类，比较、相减与 int 完全相同，跟踪器删跟踪时它跟着走，不改行为。
+FEAT = False
+FEAT_COLS = ("t", "uid", "lab", "since", "age", "hits", "inreg", "frac", "spread", "speed", "dist", "rel",
+             "born_true", "ever", "d_true")
+_UID = [0]
+
+
+class Tag(int):
+    """跟踪的出生步，另带编号 uid、出生时 MATCH_R 内有没有真盘 born_true、以前配上过没有 ever。"""
+
+
+def tag_births(tracker, tm):
+    """给这一步新出生的跟踪（出生步还是普通 int 的）挂上编号。"""
+    for k, b in enumerate(tracker.born):
+        if type(b) is int:
+            x = Tag(b)
+            x.uid = _UID[0]; _UID[0] += 1
+            mu = tracker.P[:, k].mean(0)
+            x.born_true = bool(len(tm) and float(np.linalg.norm(tm - mu, axis=-1).min()) < MATCH_R)
+            x.ever = False
+            tracker.born[k] = x
+
+
+def feat_tracks(tracker, tm, a, heading, t, pred, m, rec):
+    """修复 R5-c：每条已确认跟踪一行（列见 FEAT_COLS）；lab 0 配上、1 重复、2 没有真盘；m 是 match_tracks 的结果。"""
+    ks = tracker.confirmed()
+    mk = {k for k, _ in m}
+    tnow = tracker.t - 1
+    out = rec.setdefault("feat", [])
+    for q, k in enumerate(ks):
+        Pk = tracker.P[:, k]
+        mu = Pk.mean(0)
+        dt_ = float(np.linalg.norm(tm - mu, axis=-1).min()) if len(tm) else math.inf
+        lab = 0 if q in mk else (1 if dt_ < MATCH_R else 2)
+        frac = float(np.mean([tracker._in_region(p, a, heading) for p in Pk]))
+        spread = float(np.sqrt(np.mean(np.sum((Pk - mu) ** 2, axis=1))))
+        hs = np.arange(1, pred.shape[0] + 1)
+        rel = float(np.min(np.linalg.norm(pred[:, q] - a, axis=-1) - t10.A_STEP * hs))
+        b = tracker.born[k]
+        r = lambda x: round(float(x), 4)  # noqa: E731
+        out.append([t, b.uid, lab, tnow - tracker.last[k], tnow - int(b), tracker.hits[k], int(bool(tracker._in_region(mu, a, heading))),
+                    r(frac), r(spread), r(np.linalg.norm(tracker.V[:, k].mean(0))), r(np.linalg.norm(mu - a)), r(rel),
+                    int(b.born_true), int(b.ever), r(min(dt_, 99.0))])
+        if q in mk:
+            b.ever = True
+
+
 def plan_diag(a, goal, field, pillars, pred):
     """修复 R5：规划这一步的候选情况（与 plan_tol / t10.plan 的筛法相同，只计数）：
     (走动候选里整条轨迹不碰柱子的个数, 其中离预测盘 ≥ SAFE 的个数, 原地不碰柱子, 原地离预测盘 ≥ SAFE)。"""
@@ -863,6 +911,9 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             tm_ = truth - a_true + a_est
             if AUDIT:
                 mt_ = audit_tracks(tracker, tm_, a_est, heading, rec)
+                if FEAT:                                  # 修复 R5-c：只记录
+                    tag_births(tracker, tm_)
+                    feat_tracks(tracker, tm_, a_est, heading, t, pred, mt_, rec)
             else:
                 ks_ = tracker.confirmed()
                 mt_ = match_tracks(tracker.P[:, ks_].mean(0) if ks_ else np.zeros((0, 2)), tm_)
@@ -1110,6 +1161,7 @@ def main() -> int:
                     help="修复 R5：只跑这些回合，JSON {种子: [回合号]}；每回合的随机数仍按原回合号取，结局可与整段逐回合比")
     ap.add_argument("--trace-arms", default="", help="修复 R5：这些臂逐步记录，写进 traces.json（只记录，不改行为）")
     ap.add_argument("--audit", action="store_true", help="修复 R5-b：每步核对规划看见的盘与真盘（只记录，不改行为）")
+    ap.add_argument("--feat", action="store_true", help="修复 R5-c：含 --audit，另把每条已确认跟踪的特征写进 feats.npz（只记录，不改行为）")
     ap.add_argument("--diagnostic-allow-unpassed-readout", action="store_true",
                     help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
     args = ap.parse_args()
@@ -1206,8 +1258,12 @@ def main() -> int:
     if any(a not in arms for a in trace_arms):
         raise RuntimeError("--trace-arms 要在 --arms 里")
     traces = {}
-    global TRACE, AUDIT
-    AUDIT = args.audit
+    global TRACE, AUDIT, FEAT
+    AUDIT = args.audit or args.feat
+    FEAT = args.feat
+    if FEAT and args.episodes_from in ("b-dev", "b-final"):
+        raise RuntimeError("阶段 B 不允许 --feat")
+    feats = []
     if any(("_gp" in a or "_tt" in a) for a in arms) and args.episodes_from in ("b-dev", "b-final"):
         raise RuntimeError("阶段 B 不允许理想臂")
     for seed in (int(x) for x in args.seeds.split(",")):
@@ -1338,6 +1394,11 @@ def main() -> int:
                 traces.setdefault(seed, {})[arm] = [{"i": i, "outcome": o[0], "trace": o[1].get("trace", []), "end": o[1].get("end"),
                                                      "map": o[1].get("map")} for i, o in zip(idx, res)]
                 (out / "traces.json").write_text(json.dumps(traces, ensure_ascii=False))
+            if FEAT and arm != "struct90m":                 # 修复 R5-c：逐条跟踪的特征另存，不进 results.json
+                ai = arms.index(arm)
+                feats += [[seed, i, ai] + x for i, o in zip(idx, res) for x in o[1].get("feat", [])]
+                np.savez_compressed(out / "feats.npz", cols=np.array(("seed", "i", "arm") + FEAT_COLS),
+                                    arms=np.array(arms), data=np.array(feats, float).reshape(-1, 3 + len(FEAT_COLS)))
             v = summarize(res, time.time() - ta)
             row[arm] = v
             if args.episodes_from == "t11d2" and arm in t11d2_ref.get(seed, {}):
