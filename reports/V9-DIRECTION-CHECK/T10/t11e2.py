@@ -141,7 +141,7 @@ def audit_tracks(tracker, tm, a, heading, rec):
     near = [k for k in range(len(mu)) if len(tm) and np.linalg.norm(tm - mu[k], axis=-1).min() < MATCH_R]
     ghost = len(mu) - len(near)
     dup = len(near) - len(m)
-    inreg = sum(tracker._in_region(q, a, heading) for q in tm)
+    inreg = int(sum(bool(tracker._in_region(q, a, heading)) for q in tm))
     au = rec.setdefault("audit", [0, 0, 0, 0, 0, 0])
     for q, x in enumerate((len(ks), len(m), ghost, dup, inreg, 1)):
         au[q] += x
@@ -967,7 +967,7 @@ def summarize(res, sec):
     if res[0][1].get("audit") is not None:
         au = np.sum([r[1]["audit"] for r in res], axis=0)
         v["audit"] = {k: float(au[q] / max(au[5], 1)) for q, k in enumerate(("conf", "matched", "ghost", "dup", "true_in_region"))}
-        v["audit_ep"] = [r[1]["audit"] for r in res]
+        v["audit_ep"] = [[int(x) for x in r[1]["audit"]] for r in res]
     if res[0][1].get("pose_err"):
         v["pose_err_mean"] = float(np.mean([x for r in res for x in r[1]["pose_err"]]))
     pc = np.array([x for r in res for x in r[1].get("pose_cal", [])]).reshape(-1, 3)
