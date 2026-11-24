@@ -71,6 +71,26 @@ R3_NS = "dirchk-r3-eval"                                 # 修复 R4：被挡检
 # 修复 R4（被挡检测，只用已有的观测）：_bd{n}，先验 π = n / 1000。上一步走了 cmd 时，这一步的结构化柱子观测按自建地图合成一个位姿观测，
 # 比「走了」（均值 a_est，方差 P + R）和「被挡」（均值 a_est − cmd，方差 P − 0.02² + R）两个假设的似然，得后验 p0；
 # 再把两个假设按 p0 合成一个高斯（均值加权，方差含两均值之差），然后照常做位姿修正。
+# 修复 R4-b：_bc，同 _bd，但先验每步按余隙算：规划只保证估计的终点在柱子（半径 + 0.3）外，真被挡要误差大过余隙。
+# 每根自建地图里的柱子给 Φ((r + 0.3 − d) / √(P + 柱子方差))，四面场地边给 Φ((0.3 − 离边距离) / √P)，
+# 先验 = 1 − ∏(1 − 各项)，夹在 [BC_FLOOR, 0.999]；BC_FLOOR 留给还没进地图的柱子。
+BC_FLOOR = 0.001
+
+
+def _phi(z):
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def clear_prior(a, P, est_map):
+    """修复 R4-b：指令终点 a（估计）被挡的先验，只用自建地图 [cx, cy, r, 方差]、P 与已知的场地大小。"""
+    q = 1.0
+    for m in est_map:
+        d = math.hypot(a[0] - m[0], a[1] - m[1])
+        q *= 1.0 - _phi((m[2] + t10.A_R - d) / math.sqrt(max(P + m[3], 1e-12)))
+    sp = math.sqrt(max(P, 1e-12))
+    for x in (a[0], a[1]):
+        q *= (1.0 - _phi((t10.A_R - x) / sp)) * (1.0 - _phi((x - (W.ARENA - t10.A_R)) / sp))
+    return min(0.999, max(BC_FLOOR, 1.0 - q))
 DIAG_TOKENS = ("_tp", "_ms", "_km", "_r7", "_pl", "_nn", "_eq", "_bk", "_mp")   # 诊断记号，可叠加；去掉后才是定位上限臂（PMODE）的名字
 # 修复 R1-c：_pl 规划换成 struct90m 的 t10.plan（到达容差 0.4）；_nn 真实移动不加执行噪声；_eq 与 run_struct 对齐随机数流
 # （只许与 _tp、_km 同用：跳过位姿修正那段循环，它在真值位姿下不改变位姿只耗随机数；执行噪声另用一条随机数流；
@@ -486,6 +506,12 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     bd_pi = int(mbd.group(1)) / 1000 if mbd else None
     if bd_pi is not None and not 0 < bd_pi < 1:
         raise ValueError("_bd 的先验要在 (0, 1) 内")
+    bc = "_bc" in arm                                     # 修复 R4-b：同 _bd，先验按指令终点离自建地图障碍的余隙算
+    if bc and bd_pi is not None:
+        raise ValueError("_bc 与 _bd 只取一个")
+    if bc:
+        bd_pi = BC_FLOOR                                  # 占位，真正的先验每步按余隙算（last_pi）
+    last_pi = None
     if bd_pi is not None and bk:
         raise ValueError("_bd 不与 _bk 同用")
     rec["bd"] = []                                        # 修复 R4：每次检验 [真的被挡, p0, 关联的柱子数, |cmd|, |新息|, √S1, 对数似然比]
@@ -685,12 +711,13 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                 S1, S0 = P + Rb, P0 + Rb
                 d1, d0 = float(np.sum((a_bar - a_est) ** 2)), float(np.sum((a_bar - (a_est - last_cmd)) ** 2))
                 llr = (-d0 / (2 * S0) - math.log(S0)) - (-d1 / (2 * S1) - math.log(S1))   # 对数似然比：被挡对走了（二维各向同性）
-                lo = math.log(bd_pi / (1 - bd_pi)) + llr
+                pi_ = last_pi if bc else bd_pi
+                lo = math.log(pi_ / (1 - pi_)) + llr
                 p0 = 1.0 / (1.0 + math.exp(-lo)) if lo > -700 else 0.0
                 c2 = float(np.sum(last_cmd ** 2))
                 a_est = a_est - p0 * last_cmd
                 P = (1 - p0) * P + p0 * P0 + p0 * (1 - p0) * c2 / 2   # 两个假设合成一个高斯，每轴方差
-                rec["bd"].append([bool(last_blk), p0, n_a, math.sqrt(c2), math.sqrt(d1), math.sqrt(S1), llr])
+                rec["bd"].append([bool(last_blk), p0, n_a, math.sqrt(c2), math.sqrt(d1), math.sqrt(S1), llr, pi_])
         for cx, cy, r, rel in obs:
             guess = a_est + rel
             j = min(range(len(est_map)), key=lambda i: np.hypot(*(np.array(est_map[i][:2]) - guess)), default=None)
@@ -779,6 +806,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                 KX[:2] += cmd
                 KS[:2, :2] += t11a.MOTION_SIGMA ** 2 * np.eye(2)
             P += t11a.MOTION_SIGMA ** 2
+            if bc:                                       # 修复 R4-b：只用自己的地图、估计位姿和 P
+                last_pi = clear_prior(a_est, P, est_map)
             new_true = a_true + cmd if nn else a_true + cmd + (rng if rng_m is None else rng_m).normal(0, t11a.MOTION_SIGMA, 2)
             if t10.free_point(new_true, true_pil):
                 a_true = new_true
@@ -882,6 +911,10 @@ def summarize(res, sec):
                                              "blk_detect05": float(np.mean(p0[yb & (np.abs(b[:, 3] - s_) < 1e-6)] > 0.5))
                                              if (yb & (np.abs(b[:, 3] - s_) < 1e-6)).any() else None}
                                for s_ in (t10.A_STEP / 2, t10.A_STEP)}}
+        if b.shape[1] >= 8:                                  # 修复 R4-b：先验的分布与标定（期望被挡次数对实际）
+            v["bd"].update({"pi_blk_q": q(b[yb, 7]), "pi_move_q": q(b[~yb, 7]), "pi_sum": float(b[:, 7].sum()),
+                            "frac_pi_gt0.01_blk": float(np.mean(b[yb, 7] > 0.01)) if yb.any() else None,
+                            "frac_pi_gt0.01_move": float(np.mean(b[~yb, 7] > 0.01)) if (~yb).any() else None})
     nd = sum(r[1].get("n_det", 0) for r in res)
     if nd:
         v["vel_read_frac"] = sum(r[1]["n_vel"] for r in res) / max(nd, 1)
