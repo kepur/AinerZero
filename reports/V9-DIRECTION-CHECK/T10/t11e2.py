@@ -105,7 +105,38 @@ REACH_LO, REACH_HI = t11a.PLAN_REACH, t10.REACH
 def diag_base(arm: str) -> str:
     for t in DIAG_TOKENS + ("_r40t",):
         arm = arm.replace(t, "")
-    return re.sub(r"_at\d+", "", arm)
+    return re.sub(r"_(at|bd|rs)\d+|_bc", "", arm)       # 修复 R5：_bc、_bd{n}、_rs{n} 也是诊断记号
+
+
+# 修复 R5 诊断（拆剩下的 0.030）：TRACE 为真时，run_full / run_struct 逐步记一行（见 trace_row），不改任何行为、不耗随机数；
+# _rs{n}：同一臂换一条随机数流（[seed, i, 13, n]），作零扰动对照，量超时在换噪声后还剩多少。
+TRACE = False
+
+
+def plan_diag(a, goal, field, pillars, pred):
+    """修复 R5：规划这一步的候选情况（与 plan_tol / t10.plan 的筛法相同，只计数）：
+    (走动候选里整条轨迹不碰柱子的个数, 其中离预测盘 ≥ SAFE 的个数, 原地不碰柱子, 原地离预测盘 ≥ SAFE)。"""
+    nf = ns = 0
+    stay_f = stay_s = False
+    for h, s in t10.CANDS:
+        step = np.array([math.cos(h), math.sin(h)]) * s
+        traj = a[None] + np.arange(1, t10.H + 1)[:, None] * step[None]
+        ok = all(t10.free_point(q, pillars) for q in traj)
+        clear = float(np.linalg.norm(traj[:, None, :] - pred, axis=-1).min()) if pred.shape[1] else math.inf
+        if s == 0:
+            stay_f, stay_s = ok, ok and clear >= t10.SAFE
+        elif ok:
+            nf += 1
+            ns += clear >= t10.SAFE
+    return nf, ns, stay_f, stay_s
+
+
+def trace_row(t, a_true, a_est, P, h, s, goal, tol, diag, n_trk, n_map):
+    """[t, 真 x, 真 y, 估 x, 估 y, P, 朝向, 步长, 真离目标, 估离目标, 容差, 走动不碰柱子数, 走动安全数, 原地不碰柱子, 原地安全,
+    跟踪轨迹数, 地图柱子数]；被挡与这一步的 p0 在走完后补上。"""
+    r = lambda x: round(float(x), 4)  # noqa: E731
+    return [t, r(a_true[0]), r(a_true[1]), r(a_est[0]), r(a_est[1]), r(P), r(h), r(s), r(np.linalg.norm(a_true - goal)),
+            r(np.linalg.norm(a_est - goal)), r(tol), diag[0], diag[1], int(diag[2]), int(diag[3]), n_trk, n_map]
 
 
 def plan_tol(a, goal, field, pillars, pred, reach, tie=True):
@@ -462,6 +493,9 @@ def run_struct(ep, start, goal, model, rng, cf_models):
         prev_near = record(tracker, rec, t, ep, a, a, cf_models)
         pred = tracker.predict(t10.H)
         h, s = t10.plan(a, goal, field, pil, pred)
+        if TRACE:                                         # 修复 R5：只记录；真值位姿，P = 0，容差 0.4
+            rec.setdefault("trace", []).append(trace_row(t, a, a, 0.0, h, s, goal, t10.REACH, plan_diag(a, goal, field, pil, pred),
+                                                         int(pred.shape[1]), len(pil)) + [0, -1.0])
         if s > 0:
             heading = h
             a = a + np.array([math.cos(h), math.sin(h)]) * s
@@ -580,6 +614,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     ego_disp = np.zeros(2)
     for t in range(t10.MAX_STEPS):
         truth = ep.steps[t].positions
+        p0_t = None                                       # 修复 R5：这一步被挡检验的 p0（只作记录）
         if tp:
             a_est, P = a_true.copy(), 0.0
         if kf:
@@ -718,6 +753,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                 a_est = a_est - p0 * last_cmd
                 P = (1 - p0) * P + p0 * P0 + p0 * (1 - p0) * c2 / 2   # 两个假设合成一个高斯，每轴方差
                 rec["bd"].append([bool(last_blk), p0, n_a, math.sqrt(c2), math.sqrt(d1), math.sqrt(S1), llr, pi_])
+                p0_t = p0                                    # 修复 R5：只作记录
         for cx, cy, r, rel in obs:
             guess = a_est + rel
             j = min(range(len(est_map)), key=lambda i: np.hypot(*(np.array(est_map[i][:2]) - guess)), default=None)
@@ -788,11 +824,18 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             rec["pose_cal"].append((float(np.linalg.norm(a_est - goal)), float(np.linalg.norm(a_est - a_true)), float(math.sqrt(P))))
             rec["pose_blk"].append((float(np.linalg.norm(a_est - a_true)), t - blk_t if blk_t >= 0 else -1))
         if at_k is not None:
-            h, s = plan_tol(a_est, goal, field, pillars, pred, min(REACH_HI, max(REACH_LO, REACH_HI - at_k * math.sqrt(P))))
+            tol_ = min(REACH_HI, max(REACH_LO, REACH_HI - at_k * math.sqrt(P)))
+            h, s = plan_tol(a_est, goal, field, pillars, pred, tol_)
         elif r40t:
+            tol_ = REACH_HI
             h, s = plan_tol(a_est, goal, field, pillars, pred, REACH_HI)
         else:
+            tol_ = t10.REACH if pl else REACH_LO
             h, s = (t10.plan if pl else t11a.plan)(a_est, goal, field, pillars, pred)
+        if TRACE:                                         # 修复 R5：只记录
+            rec.setdefault("trace", []).append(trace_row(t, a_true, a_est, P, h, s, goal, tol_,
+                                                         plan_diag(a_est, goal, field, pillars, pred), int(pred.shape[1]), len(used_map)))
+            rec["trace"][-1] += [0, -1.0 if p0_t is None else round(float(p0_t), 4)]
         ego_disp = np.zeros(2)
         last_cmd, last_blk = None, False
         if s > 0:
@@ -814,6 +857,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             else:
                 rec["blocked"] += 1                          # 被真柱子挡住，真实位置没动，估计位置照走
                 last_blk = True                              # 修复 R4：只作记录，检验不用它
+                if TRACE:
+                    rec["trace"][-1][17] = 1
                 blk_run = blk_run + 1 if blk_t == t - 1 else 1
                 blk_max, blk_t = max(blk_max, blk_run), t
                 if rec["first_blk"] < 0:
@@ -992,6 +1037,9 @@ def main() -> int:
     ap.add_argument("--freeze", type=Path, default=None, help="阶段 B final：冻结记录，核对不一致就不跑")
     ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2", "r3"), default="t11e",
                     help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
+    ap.add_argument("--subset", type=Path, default=None,
+                    help="修复 R5：只跑这些回合，JSON {种子: [回合号]}；每回合的随机数仍按原回合号取，结局可与整段逐回合比")
+    ap.add_argument("--trace-arms", default="", help="修复 R5：这些臂逐步记录，写进 traces.json（只记录，不改行为）")
     ap.add_argument("--diagnostic-allow-unpassed-readout", action="store_true",
                     help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
     args = ap.parse_args()
@@ -1013,7 +1061,7 @@ def main() -> int:
     t0 = time.time()
     safe0 = t10.SAFE
     arms = args.arms.split(",")
-    if any(diag_base(a) in PMODE for a in arms) and args.episodes_from not in ("t11d2", "r1"):
+    if any(diag_base(a) in PMODE for a in arms) and args.episodes_from not in ("t11d2", "r1", "r3"):   # r3：R4 确认段已用过，修复 R5 诊断
         raise RuntimeError("定位上限臂只在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
     if args.diagnostic_allow_unpassed_readout and args.episodes_from != "t11d2":
         raise RuntimeError("读出没过判据时只能在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
@@ -1081,6 +1129,14 @@ def main() -> int:
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
     t11d2_ref = {r["seed"]: r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"]}
     rows = []
+    subset = {int(k): [int(i) for i in v] for k, v in json.loads(args.subset.read_text()).items()} if args.subset else None
+    if subset and args.episodes_from in ("b-dev", "b-final"):
+        raise RuntimeError("阶段 B 不允许 --subset")
+    trace_arms = [a for a in args.trace_arms.split(",") if a]
+    if any(a not in arms for a in trace_arms):
+        raise RuntimeError("--trace-arms 要在 --arms 里")
+    traces = {}
+    global TRACE
     for seed in (int(x) for x in args.seeds.split(",")):
         ts = time.time()
         L.ROLLOUT_WEIGHTS = (10.0, 1.0, 1.0)          # 与 t11d2.main 相同的建模顺序，模型逐位相同
@@ -1174,27 +1230,41 @@ def main() -> int:
             log(f"[s0 复现] 抄写的 full 循环在 T11d-2 前 {REPRO_N} 回合上 {'逐回合相同' if same else '不同'}")
             if not same:
                 raise RuntimeError("抄写的 full 循环与 T11d-2 不一致，停")
+        idx = list(range(len(episodes))) if subset is None else subset[seed]
+        sel = [(i, episodes[i]) for i in idx]
+        if subset is not None:
+            row["subset"] = idx
         for arm in arms:
             ta = time.time()
             t10.SAFE = SAFE_MAIN
+            TRACE = arm in trace_arms
+            mrs = re.search(r"_rs(\d+)", arm)               # 修复 R5：零扰动对照，换一条随机数流
             try:
                 if arm == "oracle":                        # 完美假臂：真值未来位置、真位姿、已知地图（T10 的 oracle）
                     res = [(o["outcome"], {"near": 0, "trk": [], "cf": []}, None)
                            for o in (t10.run_episode("oracle", ep, s, g, m_self, np.random.default_rng([seed, i, 14]))
-                                     for i, (ep, s, g) in enumerate(episodes))]
+                                     for i, (ep, s, g) in sel)]
                 elif arm == "struct90m":
                     cfm = {"learned": m_sim, "prior": Mo.bounce}
                     res = [run_struct(ep, s, g, m_sim, np.random.default_rng([seed, i, 12]), cfm)
-                           for i, (ep, s, g) in enumerate(episodes)]
+                           for i, (ep, s, g) in sel]
                 else:
                     model = Mo.bounce if arm.endswith("_prior") else (m_sim if "_ms" in arm else m_self)   # _ms：修复 R1
                     cfm = {"learned": m_self, "prior": Mo.bounce} if arm in CF_ARMS else None
                     eqa = "_eq" in arm                       # 修复 R1-c：主随机数流同 struct90m，执行噪声另用一条
-                    res = [run_full(arm, ep, s, g, model, pnet, vnet, np.random.default_rng([seed, i, 12 if eqa else 13]), calib,
+                    if mrs and eqa:
+                        raise ValueError("_rs 不与 _eq 同用")
+                    res = [run_full(arm, ep, s, g, model, pnet, vnet,
+                                    np.random.default_rng([seed, i, 13, int(mrs.group(1))] if mrs else [seed, i, 12 if eqa else 13]), calib,
                                     (sc, ss), sv_table, cfm, v4, gpack,
-                                    np.random.default_rng([seed, i, 15]) if eqa else None) for i, (ep, s, g) in enumerate(episodes)]
+                                    np.random.default_rng([seed, i, 15]) if eqa else None) for i, (ep, s, g) in sel]
             finally:
                 t10.SAFE = safe0
+                TRACE = False
+            if arm in trace_arms:                           # 修复 R5：逐步记录另存，不进 results.json
+                traces.setdefault(seed, {})[arm] = [{"i": i, "outcome": o[0], "trace": o[1].get("trace", []), "end": o[1].get("end"),
+                                                     "map": o[1].get("map")} for i, o in zip(idx, res)]
+                (out / "traces.json").write_text(json.dumps(traces, ensure_ascii=False))
             v = summarize(res, time.time() - ta)
             row[arm] = v
             if args.episodes_from == "t11d2" and arm in t11d2_ref.get(seed, {}):
