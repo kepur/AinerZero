@@ -106,7 +106,7 @@ REACH_LO, REACH_HI = t11a.PLAN_REACH, t10.REACH
 def diag_base(arm: str) -> str:
     for t in DIAG_TOKENS + ("_r40t",):
         arm = arm.replace(t, "")
-    return re.sub(r"_(at|bd|rs|pm)\d+|_bc|_gp|_tt", "", arm)   # 修复 R5：_bc、_bd{n}、_rs{n}、_gp、_tt 也是诊断记号；R6：_pm{n}
+    return re.sub(r"_(at|bd|rs|pm|lk)\d+|_bc|_gp|_tt", "", arm)   # 修复 R5：_bc、_bd{n}、_rs{n}、_gp、_tt 也是诊断记号；R6：_pm{n}；R7：_lk{n}
 
 
 # 修复 R5 诊断（拆剩下的 0.030）：TRACE 为真时，run_full / run_struct 逐步记一行（见 trace_row），不改任何行为、不耗随机数；
@@ -265,6 +265,28 @@ def plan_risk(a, goal, field, pillars, mpred, reach, pstar, tie=True):
         if score < best_score:
             best, best_score = (h, s), score
     return best if best is not None else fallback
+
+
+# 修复 R7（主动去看）：_lk{L} 相机朝向与走的方向分开，最多偏 L 度；_lk0 永远往前看，只作核对。struct90m_lk{L} 是参照。
+def choose_gaze(tracker, a, a_next, fwd, pref, chosen, pred, lim):
+    """下一帧的相机朝向。pref：不看盘规划出的候选 (h0, s0)；chosen：照原样规划出的 (h, s)；
+    pred：规划用的均值预测 [H, 已确认跟踪, 2]；fwd：往前看的朝向。返回 (朝向, 看的跟踪在 pred 里的序号或 None)。"""
+    if tuple(pref) == tuple(chosen) or not pred.shape[1]:
+        return fwd, None
+    h0, s0 = pref
+    traj = a[None] + np.arange(1, t10.H + 1)[:, None] * (np.array([math.cos(h0), math.sin(h0)]) * s0)[None]
+    d = np.linalg.norm(traj[:, None, :] - pred, axis=-1)            # [H, k]
+    blk = d < t10.SAFE
+    hit = [j for j in range(d.shape[1]) if blk[:, j].any()]
+    if not hit:
+        return fwd, None
+    j = min(hit, key=lambda j: (int(np.argmax(blk[:, j])), float(d[:, j].min()), j))
+    q = pred[0, j]
+    if tracker._in_region(q, a_next, fwd):
+        return fwd, None
+    off = E.wrap(math.atan2(q[1] - a_next[1], q[0] - a_next[0]) - fwd)
+    g = fwd + max(-lim, min(lim, off))
+    return (g, j) if tracker._in_region(q, a_next, g) else (fwd, None)
 
 
 def plan_tol(a, goal, field, pillars, pred, reach, tie=True):
@@ -607,9 +629,9 @@ def record(tracker, rec, t, ep, a_true, a_est, cf_models):
     return prev_near
 
 
-def run_struct(ep, start, goal, model, rng, cf_models):
-    """照抄 t11c2b.run_episode 的 struct90m（同 t11e_diag），只多记录。"""
-    rec = {"near": 0, "trk": [], "cf": []}
+def run_struct(ep, start, goal, model, rng, cf_models, lk=None):
+    """照抄 t11c2b.run_episode 的 struct90m（同 t11e_diag），只多记录。lk：修复 R7 的 L（弧度），None 即原样。"""
+    rec = {"near": 0, "trk": [], "cf": [], "n_look": 0}
     pil = ep.pillars
     field = t10.distance_field(goal, pil)
     a = start.copy()
@@ -623,12 +645,19 @@ def run_struct(ep, start, goal, model, rng, cf_models):
         if AUDIT:                                         # 修复 R5-b：只记录
             audit_tracks(tracker, ep.steps[t].positions, a, heading, rec)
         h, s = t10.plan(a, goal, field, pil, pred)
+        if lk is not None:                                # 修复 R7：同 run_full 的规则，规划换成 t10.plan
+            fwd = h if s > 0 else heading
+            a_next = a + np.array([math.cos(h), math.sin(h)]) * s
+            gaze, tgt = choose_gaze(tracker, a, a_next, fwd, t10.plan(a, goal, field, pil, np.zeros((t10.H, 0, 2))), (h, s), pred, lk)
+            rec["n_look"] += tgt is not None
         if TRACE:                                         # 修复 R5：只记录；真值位姿，P = 0，容差 0.4
             rec.setdefault("trace", []).append(trace_row(t, a, a, 0.0, h, s, goal, t10.REACH, plan_diag(a, goal, field, pil, pred),
                                                          int(pred.shape[1]), len(pil)) + [0, -1.0])
         if s > 0:
             heading = h
             a = a + np.array([math.cos(h), math.sin(h)]) * s
+        if lk is not None:
+            heading = gaze
         dn = np.linalg.norm(ep.steps[t + 1].positions - a, axis=-1)
         rec["steps"] = t + 1                              # 修复 R5-b：用了几步
         if dn.min() < t10.HIT:
@@ -675,6 +704,11 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     pstar = int(mpm.group(1)) / 100 if mpm else None
     if pstar is not None and not (0 < pstar < 1 and at_k is not None and not (gp or tt or vel)):
         raise ValueError("_pm 的 p* 要在 (0, 1) 内，只接在 _at 臂上，不与 _gp、_tt、速度读出同用")
+    mlk = re.search(r"_lk(\d+)", arm)                     # 修复 R7：主动去看，相机最多偏离走的方向 L 度
+    lk = math.radians(int(mlk.group(1))) if mlk else None
+    if lk is not None and not (int(mlk.group(1)) <= 180 and at_k is not None and pstar is None and not (gp or tt or vel)):
+        raise ValueError("_lk 的 L 要在 [0, 180] 内，只接在 _at 臂上，不与 _pm、_gp、_tt、速度读出同用")
+    rec["n_look"] = 0
     mbd = re.search(r"_bd(\d+)", arm)                     # 修复 R4：被挡检测，先验 π = n / 1000
     bd_pi = int(mbd.group(1)) / 1000 if mbd else None
     if bd_pi is not None and not 0 < bd_pi < 1:
@@ -1001,6 +1035,12 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             rec.setdefault("trace", []).append(trace_row(t, a_true, a_est, P, h, s, goal, tol_,
                                                          plan_diag(a_est, goal, field, pillars, pred), int(pred.shape[1]), len(used_map)))
             rec["trace"][-1] += [0, -1.0 if p0_t is None else round(float(p0_t), 4)]
+        if lk is not None:                                # 修复 R7：下一帧看哪（只用自己的跟踪、地图、估计位姿）
+            fwd = h if s > 0 else heading
+            a_next = a_est + np.array([math.cos(h), math.sin(h)]) * s
+            pref = plan_tol(a_est, goal, field, pillars, np.zeros((t10.H, 0, 2)), tol_)
+            gaze, tgt = choose_gaze(tracker, a_est, a_next, fwd, pref, (h, s), pred, lk)
+            rec["n_look"] += tgt is not None
         ego_disp = np.zeros(2)
         last_cmd, last_blk = None, False
         if s > 0:
@@ -1035,6 +1075,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                         KX[:2] -= cmd
                         KS[:2, :2] -= t11a.MOTION_SIGMA ** 2 * np.eye(2)
                     P = max(P - t11a.MOTION_SIGMA ** 2, 0.0)
+        if lk is not None:                                # 修复 R7：相机朝向与走的方向分开
+            heading = gaze
         rec["pose_err"].append(float(np.linalg.norm(a_est - a_true)))
         rec["steps"] = t + 1                              # 修复 R5-b：用了几步
         dn = np.linalg.norm(ep.steps[t + 1].positions - a_true, axis=-1)
@@ -1106,6 +1148,8 @@ def summarize(res, sec):
                                        "est_dist_median": float(np.median([e[1] for e in to])),
                                        "pose_err_median": float(np.median([e[2] for e in to])),
                                        "frac_est_within_04": float(np.mean([e[1] < REACH_HI for e in to]))}
+    if "n_look" in res[0][1] and res[0][1].get("steps") is not None:   # 修复 R7：转头去看的步占比
+        v["look_frac"] = sum(r[1]["n_look"] for r in res) / max(sum(r[1]["steps"] for r in res), 1)
     if "n_move" in res[0][1]:                                # 修复 R4：每步被挡的先验要用的走动步数
         v["moves_per_ep"] = float(np.mean([r[1]["n_move"] for r in res]))
         v["blocked_per_move"] = sum(r[1]["blocked"] for r in res) / max(sum(r[1]["n_move"] for r in res), 1)
@@ -1426,9 +1470,12 @@ def main() -> int:
                     res = [(o["outcome"], {"near": 0, "trk": [], "cf": []}, None)
                            for o in (t10.run_episode("oracle", ep, s, g, m_self, np.random.default_rng([seed, i, 14]))
                                      for i, (ep, s, g) in sel)]
-                elif arm == "struct90m":
+                elif arm == "struct90m" or re.fullmatch(r"struct90m_lk\d+", arm):   # 修复 R7：struct90m_lk{L} 只作参照
                     cfm = {"learned": m_sim, "prior": Mo.bounce}
-                    res = [run_struct(ep, s, g, m_sim, np.random.default_rng([seed, i, 12]), cfm)
+                    lk_s = math.radians(int(arm.split("_lk")[1])) if "_lk" in arm else None
+                    if lk_s is not None and lk_s > math.pi + 1e-9:
+                        raise ValueError("_lk 的 L 要在 [0, 180] 内")
+                    res = [run_struct(ep, s, g, m_sim, np.random.default_rng([seed, i, 12]), cfm, lk_s)
                            for i, (ep, s, g) in sel]
                 else:
                     model = Mo.bounce if arm.endswith("_prior") else (m_sim if "_ms" in arm else m_self)   # _ms：修复 R1
