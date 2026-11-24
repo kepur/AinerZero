@@ -105,12 +105,47 @@ REACH_LO, REACH_HI = t11a.PLAN_REACH, t10.REACH
 def diag_base(arm: str) -> str:
     for t in DIAG_TOKENS + ("_r40t",):
         arm = arm.replace(t, "")
-    return re.sub(r"_(at|bd|rs)\d+|_bc", "", arm)       # 修复 R5：_bc、_bd{n}、_rs{n} 也是诊断记号
+    return re.sub(r"_(at|bd|rs)\d+|_bc|_gp|_tt", "", arm)   # 修复 R5：_bc、_bd{n}、_rs{n}、_gp、_tt 也是诊断记号
 
 
 # 修复 R5 诊断（拆剩下的 0.030）：TRACE 为真时，run_full / run_struct 逐步记一行（见 trace_row），不改任何行为、不耗随机数；
 # _rs{n}：同一臂换一条随机数流（[seed, i, 13, n]），作零扰动对照，量超时在换噪声后还剩多少。
 TRACE = False
+# 修复 R5-b 诊断（走得慢在哪）：AUDIT 为真时，每步核对规划看见的盘（已确认的跟踪）与真盘，只记录。
+# _gp（理想的跟踪取舍）：规划只看与真盘一对一配上（1.0 米内，估计坐标系）的跟踪，重复的和没有真盘的去掉；跟踪器本身不变。
+# _tt（理想的跟踪状态）：同 _gp，配上的跟踪换成真盘此刻的位置与速度，再用同一个模型往前推。
+AUDIT = False
+MATCH_R = 1.0
+
+
+def match_tracks(mu, tm, r=MATCH_R):
+    """跟踪均值 mu [k, 2] 与真盘 tm [n, 2] 按距离从近到远贪心一对一配，距离 < r。返回 [(跟踪序号, 真盘序号)]。"""
+    if not len(mu) or not len(tm):
+        return []
+    d = np.linalg.norm(mu[:, None, :] - tm[None], axis=-1)
+    out, ut, ud = [], set(), set()
+    for q in np.argsort(d, axis=None):
+        k, j = divmod(int(q), d.shape[1])
+        if d[k, j] >= r:
+            break
+        if k not in ut and j not in ud:
+            out.append((k, j)); ut.add(k); ud.add(j)
+    return out
+
+
+def audit_tracks(tracker, tm, a, heading, rec):
+    """修复 R5-b：这一步规划看见的盘 = 已确认的跟踪；记 [已确认, 配上, 没有真盘的, 重复的, 跟踪区域里的真盘, 步数]。"""
+    ks = tracker.confirmed()
+    mu = tracker.P[:, ks].mean(0) if ks else np.zeros((0, 2))
+    m = match_tracks(mu, tm)
+    near = [k for k in range(len(mu)) if len(tm) and np.linalg.norm(tm - mu[k], axis=-1).min() < MATCH_R]
+    ghost = len(mu) - len(near)
+    dup = len(near) - len(m)
+    inreg = sum(tracker._in_region(q, a, heading) for q in tm)
+    au = rec.setdefault("audit", [0, 0, 0, 0, 0, 0])
+    for q, x in enumerate((len(ks), len(m), ghost, dup, inreg, 1)):
+        au[q] += x
+    return m
 
 
 def plan_diag(a, goal, field, pillars, pred):
@@ -492,6 +527,8 @@ def run_struct(ep, start, goal, model, rng, cf_models):
         tracker.step(z, a, heading)
         prev_near = record(tracker, rec, t, ep, a, a, cf_models)
         pred = tracker.predict(t10.H)
+        if AUDIT:                                         # 修复 R5-b：只记录
+            audit_tracks(tracker, ep.steps[t].positions, a, heading, rec)
         h, s = t10.plan(a, goal, field, pil, pred)
         if TRACE:                                         # 修复 R5：只记录；真值位姿，P = 0，容差 0.4
             rec.setdefault("trace", []).append(trace_row(t, a, a, 0.0, h, s, goal, t10.REACH, plan_diag(a, goal, field, pil, pred),
@@ -500,6 +537,7 @@ def run_struct(ep, start, goal, model, rng, cf_models):
             heading = h
             a = a + np.array([math.cos(h), math.sin(h)]) * s
         dn = np.linalg.norm(ep.steps[t + 1].positions - a, axis=-1)
+        rec["steps"] = t + 1                              # 修复 R5-b：用了几步
         if dn.min() < t10.HIT:
             return "collision", rec, int(np.argmin(dn)) in prev_near
         if np.linalg.norm(a - goal) < t10.REACH:
@@ -536,6 +574,10 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     rec["pose_blk"] = []                                  # 修复 R3：同 pose_cal 的步，(位姿误差, 离上次被挡的步数；没被挡过记 -1)
     blk_t, blk_run, blk_max = -1, 0, 0                    # 修复 R3：上次被挡的步、连着被挡的步数、最长连续
     rec["first_blk"] = -1
+    gp = "_gp" in arm                                     # 修复 R5-b 诊断：理想的跟踪取舍
+    tt = "_tt" in arm                                     # 修复 R5-b 诊断：理想的跟踪状态
+    if (gp or tt) and vel:
+        raise ValueError("_gp、_tt 不与速度读出同用")
     mbd = re.search(r"_bd(\d+)", arm)                     # 修复 R4：被挡检测，先验 π = n / 1000
     bd_pi = int(mbd.group(1)) / 1000 if mbd else None
     if bd_pi is not None and not 0 < bd_pi < 1:
@@ -817,6 +859,26 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             tracker.step(z, a_est, heading)
         prev_near = record(tracker, rec, t, ep, a_true, a_est, cf_models)
         pred = tracker.predict(t10.H)
+        if AUDIT or gp or tt:                             # 修复 R5-b：真盘换到估计坐标系里与跟踪比
+            tm_ = truth - a_true + a_est
+            if AUDIT:
+                mt_ = audit_tracks(tracker, tm_, a_est, heading, rec)
+            else:
+                ks_ = tracker.confirmed()
+                mt_ = match_tracks(tracker.P[:, ks_].mean(0) if ks_ else np.zeros((0, 2)), tm_)
+            if tt:
+                js_ = [j for _, j in mt_]
+                if js_:
+                    p_, v_ = tm_[js_][None], np.asarray(ep.steps[t].velocities, float)[js_][None]
+                    out_ = []
+                    for _ in range(t10.H):
+                        p_, v_ = tracker.model(p_, v_, tracker.pillars)[:2]
+                        out_.append(p_[0])
+                    pred = np.stack(out_)
+                else:
+                    pred = np.zeros((t10.H, 0, 2))
+            elif gp:
+                pred = pred[:, [k for k, _ in mt_]]
         key = (len(used_map), tuple(round(v, 1) for m in used_map for v in m[:2]))
         if key != field_key:
             field, field_key = t10.distance_field(goal, pillars), key
@@ -871,6 +933,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                         KS[:2, :2] -= t11a.MOTION_SIGMA ** 2 * np.eye(2)
                     P = max(P - t11a.MOTION_SIGMA ** 2, 0.0)
         rec["pose_err"].append(float(np.linalg.norm(a_est - a_true)))
+        rec["steps"] = t + 1                              # 修复 R5-b：用了几步
         dn = np.linalg.norm(ep.steps[t + 1].positions - a_true, axis=-1)
         if dn.min() < t10.HIT:
             fin()
@@ -899,6 +962,12 @@ def summarize(res, sec):
     for x in trk:
         groups.setdefault(bin_label(x[0]), []).append(x[1])
     v["by_age"] = {k: {"median": med(g), "frac": len(g) / len(trk)} for k, g in groups.items()}
+    if res[0][1].get("steps") is not None:               # 修复 R5-b
+        v["steps"] = [r[1].get("steps") for r in res]
+    if res[0][1].get("audit") is not None:
+        au = np.sum([r[1]["audit"] for r in res], axis=0)
+        v["audit"] = {k: float(au[q] / max(au[5], 1)) for q, k in enumerate(("conf", "matched", "ghost", "dup", "true_in_region"))}
+        v["audit_ep"] = [r[1]["audit"] for r in res]
     if res[0][1].get("pose_err"):
         v["pose_err_mean"] = float(np.mean([x for r in res for x in r[1]["pose_err"]]))
     pc = np.array([x for r in res for x in r[1].get("pose_cal", [])]).reshape(-1, 3)
@@ -1040,6 +1109,7 @@ def main() -> int:
     ap.add_argument("--subset", type=Path, default=None,
                     help="修复 R5：只跑这些回合，JSON {种子: [回合号]}；每回合的随机数仍按原回合号取，结局可与整段逐回合比")
     ap.add_argument("--trace-arms", default="", help="修复 R5：这些臂逐步记录，写进 traces.json（只记录，不改行为）")
+    ap.add_argument("--audit", action="store_true", help="修复 R5-b：每步核对规划看见的盘与真盘（只记录，不改行为）")
     ap.add_argument("--diagnostic-allow-unpassed-readout", action="store_true",
                     help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
     args = ap.parse_args()
@@ -1136,7 +1206,10 @@ def main() -> int:
     if any(a not in arms for a in trace_arms):
         raise RuntimeError("--trace-arms 要在 --arms 里")
     traces = {}
-    global TRACE
+    global TRACE, AUDIT
+    AUDIT = args.audit
+    if any(("_gp" in a or "_tt" in a) for a in arms) and args.episodes_from in ("b-dev", "b-final"):
+        raise RuntimeError("阶段 B 不允许理想臂")
     for seed in (int(x) for x in args.seeds.split(",")):
         ts = time.time()
         L.ROLLOUT_WEIGHTS = (10.0, 1.0, 1.0)          # 与 t11d2.main 相同的建模顺序，模型逐位相同
