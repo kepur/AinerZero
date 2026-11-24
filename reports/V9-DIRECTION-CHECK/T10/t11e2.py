@@ -68,6 +68,7 @@ A3C_NS = "dirchk-a3c-eval"
 R1_NS = "dirchk-r1-eval"                                 # 修复 R1：拆 struct90m − full_gc 的诊断回合（BOARD「修复 R1 细化」）
 R2_NS = "dirchk-r2-eval"                                 # 修复 R2：到达容差的确认段（BOARD「修复 R2 细化」）
 R3_NS = "dirchk-r3-eval"                                 # 修复 R4：被挡检测的确认段（BOARD「修复 R4 细化」）
+R4_NS = "dirchk-r4-eval"                                 # 修复 R6：按成员分布规划的确认段（BOARD「修复 R6 细化」）
 # 修复 R4（被挡检测，只用已有的观测）：_bd{n}，先验 π = n / 1000。上一步走了 cmd 时，这一步的结构化柱子观测按自建地图合成一个位姿观测，
 # 比「走了」（均值 a_est，方差 P + R）和「被挡」（均值 a_est − cmd，方差 P − 0.02² + R）两个假设的似然，得后验 p0；
 # 再把两个假设按 p0 合成一个高斯（均值加权，方差含两均值之差），然后照常做位姿修正。
@@ -105,7 +106,7 @@ REACH_LO, REACH_HI = t11a.PLAN_REACH, t10.REACH
 def diag_base(arm: str) -> str:
     for t in DIAG_TOKENS + ("_r40t",):
         arm = arm.replace(t, "")
-    return re.sub(r"_(at|bd|rs)\d+|_bc|_gp|_tt", "", arm)   # 修复 R5：_bc、_bd{n}、_rs{n}、_gp、_tt 也是诊断记号
+    return re.sub(r"_(at|bd|rs|pm)\d+|_bc|_gp|_tt", "", arm)   # 修复 R5：_bc、_bd{n}、_rs{n}、_gp、_tt 也是诊断记号；R6：_pm{n}
 
 
 # 修复 R5 诊断（拆剩下的 0.030）：TRACE 为真时，run_full / run_struct 逐步记一行（见 trace_row），不改任何行为、不耗随机数；
@@ -220,6 +221,50 @@ def trace_row(t, a_true, a_est, P, h, s, goal, tol, diag, n_trk, n_map):
     r = lambda x: round(float(x), 4)  # noqa: E731
     return [t, r(a_true[0]), r(a_true[1]), r(a_est[0]), r(a_est[1]), r(P), r(h), r(s), r(np.linalg.norm(a_true - goal)),
             r(np.linalg.norm(a_est - goal)), r(tol), diag[0], diag[1], int(diag[2]), int(diag[3]), n_trk, n_map]
+
+
+# 修复 R6（按成员分布规划，_pm{p×100}）：每条已确认跟踪的成员用跟踪器同一个模型往前推 H 步（不加噪声、不耗随机数）；
+# 候选 c、跟踪 j 的 f_j = 成员里同一时刻离候选轨迹 < SAFE 的比例，风险 = 1 − Π_j (1 − f_j)；风险 ≤ p* 且不碰柱子才算安全。
+def member_pred(tracker, steps):
+    """[steps, 成员, 已确认跟踪, 2]。"""
+    ks = tracker.confirmed()
+    M = tracker.P.shape[0]
+    if not ks:
+        return np.zeros((steps, M, 0, 2))
+    p, v = tracker.P[:, ks], tracker.V[:, ks]
+    out = []
+    for _ in range(steps):
+        p, v = tracker.model(p, v, tracker.pillars)[:2]
+        out.append(p)
+    return np.stack(out)
+
+
+def plan_risk(a, goal, field, pillars, mpred, reach, pstar, tie=True):
+    """同 plan_tol，安全的判断换成按成员算的风险 ≤ pstar；没有安全的候选时取不碰柱子、风险最小（再按均值余隙大）的。"""
+    best, best_score = None, math.inf
+    fallback, fallback_key = (0.0, 0.0), (math.inf, math.inf)
+    mean = mpred.mean(1) if mpred.shape[2] else None
+    for h, s in t10.CANDS:
+        step = np.array([math.cos(h), math.sin(h)]) * s
+        traj = a[None] + np.arange(1, t10.H + 1)[:, None] * step[None]
+        ok = all(t10.free_point(q, pillars) for q in traj)
+        if mpred.shape[2]:
+            dmin = np.linalg.norm(traj[:, None, None, :] - mpred, axis=-1).min(0)      # [成员, 跟踪]
+            f = (dmin < t10.SAFE).mean(0)
+            risk = float(1.0 - np.prod(1.0 - f))
+            clear = float(np.linalg.norm(traj[:, None, :] - mean, axis=-1).min())
+        else:
+            risk, clear = 0.0, math.inf
+        if ok and (risk, -clear) < fallback_key:
+            fallback, fallback_key = (h, s), (risk, -clear)
+        if not ok or risk > pstar:
+            continue
+        rch = np.flatnonzero(np.linalg.norm(traj - goal, axis=-1) < reach)
+        score = -1e3 + rch[0] if len(rch) else t10.map_dist(field, traj[-1], goal) + (
+            0.01 * float(np.linalg.norm(traj[-1] - goal)) if tie else 0.0)
+        if score < best_score:
+            best, best_score = (h, s), score
+    return best if best is not None else fallback
 
 
 def plan_tol(a, goal, field, pillars, pred, reach, tie=True):
@@ -626,6 +671,10 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     tt = "_tt" in arm                                     # 修复 R5-b 诊断：理想的跟踪状态
     if (gp or tt) and vel:
         raise ValueError("_gp、_tt 不与速度读出同用")
+    mpm = re.search(r"_pm(\d+)", arm)                     # 修复 R6：按成员分布规划，p* = n / 100
+    pstar = int(mpm.group(1)) / 100 if mpm else None
+    if pstar is not None and not (0 < pstar < 1 and at_k is not None and not (gp or tt or vel)):
+        raise ValueError("_pm 的 p* 要在 (0, 1) 内，只接在 _at 臂上，不与 _gp、_tt、速度读出同用")
     mbd = re.search(r"_bd(\d+)", arm)                     # 修复 R4：被挡检测，先验 π = n / 1000
     bd_pi = int(mbd.group(1)) / 1000 if mbd else None
     if bd_pi is not None and not 0 < bd_pi < 1:
@@ -938,7 +987,10 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             rec["pose_blk"].append((float(np.linalg.norm(a_est - a_true)), t - blk_t if blk_t >= 0 else -1))
         if at_k is not None:
             tol_ = min(REACH_HI, max(REACH_LO, REACH_HI - at_k * math.sqrt(P)))
-            h, s = plan_tol(a_est, goal, field, pillars, pred, tol_)
+            if pstar is not None:                         # 修复 R6
+                h, s = plan_risk(a_est, goal, field, pillars, member_pred(tracker, t10.H), tol_, pstar)
+            else:
+                h, s = plan_tol(a_est, goal, field, pillars, pred, tol_)
         elif r40t:
             tol_ = REACH_HI
             h, s = plan_tol(a_est, goal, field, pillars, pred, REACH_HI)
@@ -1155,7 +1207,7 @@ def main() -> int:
     ap.add_argument("--pdir", default=None, help="视觉柱子检测的目录（T5 下，放大计划 A3），带 _vp 的臂用")
     ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
     ap.add_argument("--freeze", type=Path, default=None, help="阶段 B final：冻结记录，核对不一致就不跑")
-    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2", "r3"), default="t11e",
+    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2", "r3", "r4"), default="t11e",
                     help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
     ap.add_argument("--subset", type=Path, default=None,
                     help="修复 R5：只跑这些回合，JSON {种子: [回合号]}；每回合的随机数仍按原回合号取，结局可与整段逐回合比")
@@ -1195,7 +1247,8 @@ def main() -> int:
              "b-final": lambda i: setup_episode(i, B_FINAL_NS, 20261127),
              "r1": lambda i: setup_episode(i, R1_NS, 20261129),
              "r2": lambda i: setup_episode(i, R2_NS, 20261130),
-             "r3": lambda i: setup_episode(i, R3_NS, 20261131)}[args.episodes_from]
+             "r3": lambda i: setup_episode(i, R3_NS, 20261131),
+             "r4": lambda i: setup_episode(i, R4_NS, 20261132)}[args.episodes_from]
     if args.episodes_from == "b-final":                    # 登记段：先核对冻结，再生成 final 回合
         if args.freeze is None:
             raise RuntimeError("b-final 只能带 --freeze 跑")
@@ -1246,7 +1299,7 @@ def main() -> int:
             raise RuntimeError(f"{args.pdir} 各种子的柱子解码参数不同")
         A3.PIL_THR, A3.PCL_R, A3.PCL_MIN, A3.FALLBACK = dec["thr"], dec["cluster_r"], dec["cluster_min"], dec["fallback"]
     ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS, "a3c": A3C_NS, "b-dev": B_DEV_NS,
-          "b-final": B_FINAL_NS, "r1": R1_NS, "r2": R2_NS, "r3": R3_NS}[args.episodes_from]
+          "b-final": B_FINAL_NS, "r1": R1_NS, "r2": R2_NS, "r3": R3_NS, "r4": R4_NS}[args.episodes_from]
     log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
     t11d2_ref = {r["seed"]: r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"]}
