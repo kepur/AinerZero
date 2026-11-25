@@ -70,6 +70,12 @@ R2_NS = "dirchk-r2-eval"                                 # 修复 R2：到达容
 R3_NS = "dirchk-r3-eval"                                 # 修复 R4：被挡检测的确认段（BOARD「修复 R4 细化」）
 R4_NS = "dirchk-r4-eval"                                 # 修复 R6：按成员分布规划的确认段（BOARD「修复 R6 细化」）；R7 用了它
 R5_NS = "dirchk-r5-eval"                                 # 修复 R7-b：转速上限的确认段（BOARD「修复 R7-b 细化」）
+# 阶段 B 重做（B-I2R2/PREREG.md）：dev 与登记 final 两个新命名空间；只许跑登记的九个臂，final 要齐九个。
+B2_DEV_NS, B2_FINAL_NS = "dirchk-b2-dev", "dirchk-b2-final"
+B2_MAIN = "full_gc_bc_at30_lk180_w15"
+B2_ARMS = ("oracle", "struct90m", "struct90m_lk180_w15", "full", "full_gc", "full_bc_at30_lk180_w15",
+           B2_MAIN, B2_MAIN + "_shift", B2_MAIN + "_prior")
+STAGE_B = ("b-dev", "b-final", "b2-dev", "b2-final")
 # 修复 R4（被挡检测，只用已有的观测）：_bd{n}，先验 π = n / 1000。上一步走了 cmd 时，这一步的结构化柱子观测按自建地图合成一个位姿观测，
 # 比「走了」（均值 a_est，方差 P + R）和「被挡」（均值 a_est − cmd，方差 P − 0.02² + R）两个假设的似然，得后验 p0；
 # 再把两个假设按 p0 合成一个高斯（均值加权，方差含两均值之差），然后照常做位姿修正。
@@ -1280,7 +1286,8 @@ def main() -> int:
     ap.add_argument("--pdir", default=None, help="视觉柱子检测的目录（T5 下，放大计划 A3），带 _vp 的臂用")
     ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
     ap.add_argument("--freeze", type=Path, default=None, help="阶段 B final：冻结记录，核对不一致就不跑")
-    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2", "r3", "r4", "r5"), default="t11e",
+    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2", "r3", "r4", "r5",
+                                                     "b2-dev", "b2-final"), default="t11e",
                     help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
     ap.add_argument("--subset", type=Path, default=None,
                     help="修复 R5：只跑这些回合，JSON {种子: [回合号]}；每回合的随机数仍按原回合号取，结局可与整段逐回合比")
@@ -1322,7 +1329,9 @@ def main() -> int:
              "r2": lambda i: setup_episode(i, R2_NS, 20261130),
              "r3": lambda i: setup_episode(i, R3_NS, 20261131),
              "r4": lambda i: setup_episode(i, R4_NS, 20261132),
-             "r5": lambda i: setup_episode(i, R5_NS, 20261133)}[args.episodes_from]
+             "r5": lambda i: setup_episode(i, R5_NS, 20261133),
+             "b2-dev": lambda i: setup_episode(i, B2_DEV_NS, 20261134),
+             "b2-final": lambda i: setup_episode(i, B2_FINAL_NS, 20261135)}[args.episodes_from]
     if args.episodes_from == "b-final":                    # 登记段：先核对冻结，再生成 final 回合
         if args.freeze is None:
             raise RuntimeError("b-final 只能带 --freeze 跑")
@@ -1332,8 +1341,24 @@ def main() -> int:
         if bad:
             raise RuntimeError("冻结不一致：" + "；".join(bad))
         log("[冻结] 一致")
-    if args.episodes_from in ("b-dev", "b-final") and args.diagnostic_allow_unpassed_readout:
+    if args.episodes_from in STAGE_B and args.diagnostic_allow_unpassed_readout:
         raise RuntimeError("阶段 B 不允许诊断开关")
+    if args.episodes_from in ("b2-dev", "b2-final"):         # 阶段 B 重做：守卫都在生成回合之前
+        if len(set(arms)) != len(arms) or set(arms) - set(B2_ARMS):
+            raise RuntimeError("阶段 B 重做只跑登记的臂：" + ",".join(B2_ARMS))
+        if args.subset or args.feat or args.audit or args.trace_arms or args.skip_repro:
+            raise RuntimeError("阶段 B 重做不允许 --subset、--feat、--audit、--trace-arms、--skip-repro")
+        if args.episodes_from == "b2-final":
+            if set(arms) != set(B2_ARMS) or args.episodes != 300 or args.seeds != "0,1,2":
+                raise RuntimeError("b2-final 要齐九个登记的臂、300 个回合、种子 0,1,2")
+            if args.freeze is None:
+                raise RuntimeError("b2-final 只能带 --freeze 跑")
+            sys.path.insert(0, str(HERE.parent / "B-I2R2"))
+            import b2_freeze
+            bad = b2_freeze.check(args.freeze if args.freeze.is_absolute() else t10.ROOT / args.freeze)
+            if bad:
+                raise RuntimeError("冻结不一致：" + "；".join(bad))
+            log("[冻结] 一致")
     episodes = [setup(i) for i in range(args.episodes)]
     train_eps = [W.generate_episode("dirchk-t10-train", i, 6) for i in range(max(40, args.n_train_self))]
     fr, _, ag, ps, vs = t11c1b.build(t11c1c.CAL_NS, args.n_cal, t5.EVAL_STRIDE, 3, list(t11c1c.CAL_KINDS), 8)
@@ -1373,13 +1398,14 @@ def main() -> int:
             raise RuntimeError(f"{args.pdir} 各种子的柱子解码参数不同")
         A3.PIL_THR, A3.PCL_R, A3.PCL_MIN, A3.FALLBACK = dec["thr"], dec["cluster_r"], dec["cluster_min"], dec["fallback"]
     ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS, "a3c": A3C_NS, "b-dev": B_DEV_NS,
-          "b-final": B_FINAL_NS, "r1": R1_NS, "r2": R2_NS, "r3": R3_NS, "r4": R4_NS, "r5": R5_NS}[args.episodes_from]
+          "b-final": B_FINAL_NS, "r1": R1_NS, "r2": R2_NS, "r3": R3_NS, "r4": R4_NS, "r5": R5_NS,
+          "b2-dev": B2_DEV_NS, "b2-final": B2_FINAL_NS}[args.episodes_from]
     log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
     t11d2_ref = {r["seed"]: r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"]}
     rows = []
     subset = {int(k): [int(i) for i in v] for k, v in json.loads(args.subset.read_text()).items()} if args.subset else None
-    if subset and args.episodes_from in ("b-dev", "b-final"):
+    if subset and args.episodes_from in STAGE_B:
         raise RuntimeError("阶段 B 不允许 --subset")
     trace_arms = [a for a in args.trace_arms.split(",") if a]
     if any(a not in arms for a in trace_arms):
@@ -1388,10 +1414,10 @@ def main() -> int:
     global TRACE, AUDIT, FEAT
     AUDIT = args.audit or args.feat
     FEAT = args.feat
-    if FEAT and args.episodes_from in ("b-dev", "b-final"):
+    if FEAT and args.episodes_from in STAGE_B:
         raise RuntimeError("阶段 B 不允许 --feat")
     feats = []
-    if any(("_gp" in a or "_tt" in a) for a in arms) and args.episodes_from in ("b-dev", "b-final"):
+    if any(("_gp" in a or "_tt" in a) for a in arms) and args.episodes_from in STAGE_B:
         raise RuntimeError("阶段 B 不允许理想臂")
     for seed in (int(x) for x in args.seeds.split(",")):
         ts = time.time()
@@ -1536,8 +1562,10 @@ def main() -> int:
             v = summarize(res, time.time() - ta)
             row[arm] = v
             if args.episodes_from == "t11d2" and arm in t11d2_ref.get(seed, {}):
-                v["repro_t11d2"] = v["outcomes"] == t11d2_ref[seed][arm]["outcomes"]
-                log(f"[s{seed} {arm}] 与 T11d-2 逐回合{'相同' if v['repro_t11d2'] else '不同'}")
+                refo = t11d2_ref[seed][arm]["outcomes"]
+                if max(idx, default=-1) < len(refo):        # 复核 A42：回合不到 100 个或用了 --subset 时按回合号比，不再整表比
+                    v["repro_t11d2"] = v["outcomes"] == [refo[i] for i in idx]
+                    log(f"[s{seed} {arm}] 与 T11d-2 逐回合{'相同' if v['repro_t11d2'] else '不同'}")
             ex = ""
             if "vel_read_frac" in v:
                 ex = f" 有速度读数 {v['vel_read_frac']:.2f}（读数误差 {v['vel_read_err_median']}）"
