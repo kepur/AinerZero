@@ -1,0 +1,563 @@
+===== git rev-parse HEAD =====
+9a1d240fde05c5cdf31c78859dec5f6d2caf8406
+
+===== git diff --stat 4b853827 9a1d240f -- 不含 review/A43 =====
+ reports/V9-DIRECTION-CHECK/B-I2R2/PREREG.md        | 26 ++++--
+ .../V9-DIRECTION-CHECK/B-I2R2/boundary_check.py    | 97 ++++++++++++++++++++++
+ .../V9-DIRECTION-CHECK/B-I2R2/boundary_check.txt   |  7 ++
+ reports/V9-DIRECTION-CHECK/B-I2R2/guard_check.sh   | 17 +++-
+ reports/V9-DIRECTION-CHECK/B-I2R2/guard_check.txt  | 53 +++++++++---
+ reports/V9-DIRECTION-CHECK/B-I2R2/judge_b2.py      | 18 ++--
+ reports/V9-DIRECTION-CHECK/BOARD.md                |  7 +-
+ reports/V9-DIRECTION-CHECK/T10/t11e2.py            |  4 +
+ 8 files changed, 201 insertions(+), 28 deletions(-)
+
+===== judge_b2.py 点估计 =====
+59:def count(mats, a):
+63:def diff(runs, mats, n_ep, a, b):
+65:    return {"a": a, "b": b, "value": (count(mats, a) - count(mats, b)) / mats[a].size,   # 按成功数，见文首
+66:            "ci": boot(lambda m: m[a].mean() - m[b].mean(), mats, n_ep), "paired": [w, l]}
+91:    g["G1_ratio_struct"] = {"value": count(mats, MAIN) / count(mats, ST), "ci": boot(lambda m: m[MAIN].mean() / m[ST].mean(), mats, n_ep), "threshold": 0.85}
+92:    g["G1_ratio_struct"]["pass"] = bool(g["G1_ratio_struct"]["value"] >= 0.85)
+93:    g["G2_ratio_shift"] = {"value": count(mats, SH) / count(mats, MAIN), "ci": boot(lambda m: m[SH].mean() / m[MAIN].mean(), mats, n_ep), "threshold": 0.95}
+94:    g["G2_ratio_shift"]["pass"] = bool(g["G2_ratio_shift"]["value"] >= 0.95)
+95:    g["G3_detection_same_planner"] = diff(runs, mats, n_ep, MAIN, DET) | {"threshold": 0.05}
+96:    g["G4_vel_ratio_same_planner"] = {"value": ve[MAIN] / ve[DET], "threshold": 0.75}
+97:    g["G4_vel_ratio_same_planner"]["pass"] = bool(g["G4_vel_ratio_same_planner"]["value"] <= 0.75)
+98:    g["G5_repairs"] = diff(runs, mats, n_ep, MAIN, "full_gc") | {"threshold": 0.05}
+99:    for k in ("G3_detection_same_planner", "G5_repairs"):
+113:    rp["main_over_oracle"] = count(mats, MAIN) / count(mats, "oracle")
+114:    rp["struct_over_oracle"] = count(mats, ST) / count(mats, "oracle")
+115:    rp["main_over_structw"] = count(mats, MAIN) / count(mats, STW)
+
+===== sed judge_b2.py 56-101 =====
+    return float(lo), float(hi)
+
+
+def count(mats, a):
+    return int(mats[a].sum())
+
+
+def diff(runs, mats, n_ep, a, b):
+    w, l = paired(runs, a, b)
+    return {"a": a, "b": b, "value": (count(mats, a) - count(mats, b)) / mats[a].size,   # 按成功数，见文首
+            "ci": boot(lambda m: m[a].mean() - m[b].mean(), mats, n_ep), "paired": [w, l]}
+
+
+def judge(res: dict, expect: str) -> dict:
+    runs = sorted(res["runs"], key=lambda r: r["seed"])
+    if res["args"]["episodes_from"] != expect:
+        raise RuntimeError(f"结果来自 {res['args']['episodes_from']}，不是 {expect}")
+    n_want, s_want = EXPECT[expect]
+    if [r["seed"] for r in runs] != list(range(s_want)):
+        raise RuntimeError("种子不是 0、1、2")
+    for a in ARMS:
+        if any(a not in r for r in runs):
+            raise RuntimeError(f"缺臂 {a}")
+        if any(len(r[a]["outcomes"]) != n_want for r in runs):
+            raise RuntimeError(f"{a} 不是每个种子 {n_want} 个回合")
+    mats = {a: succ_matrix(runs, a) for a in ARMS}
+    if any(m.shape != (s_want, n_want) for m in mats.values()):
+        raise RuntimeError(f"各臂要 {s_want} 个种子 × {n_want} 个回合")
+    n_ep = n_want
+    s = {a: float(m.mean()) for a, m in mats.items()}
+    rate = {a: {k: float(np.mean([r[a][k] for r in runs])) for k in ("success", "collision", "timeout")} for a in ARMS}
+    ve = {a: float(np.mean([r[a]["near_vel_err_median"] for r in runs])) for a in ("full", "full_gc", DET, MAIN)}
+    v = {"expect": expect, "n_seeds": len(runs), "n_episodes": n_ep, "success": s, "outcomes": rate, "vel_err": ve,
+         "repro_t11d2_full_first20": [r.get("repro_t11d2_full_first20") for r in runs], "gates": {}, "report": {}}
+    g = v["gates"]
+    g["G1_ratio_struct"] = {"value": count(mats, MAIN) / count(mats, ST), "ci": boot(lambda m: m[MAIN].mean() / m[ST].mean(), mats, n_ep), "threshold": 0.85}
+    g["G1_ratio_struct"]["pass"] = bool(g["G1_ratio_struct"]["value"] >= 0.85)
+    g["G2_ratio_shift"] = {"value": count(mats, SH) / count(mats, MAIN), "ci": boot(lambda m: m[SH].mean() / m[MAIN].mean(), mats, n_ep), "threshold": 0.95}
+    g["G2_ratio_shift"]["pass"] = bool(g["G2_ratio_shift"]["value"] >= 0.95)
+    g["G3_detection_same_planner"] = diff(runs, mats, n_ep, MAIN, DET) | {"threshold": 0.05}
+    g["G4_vel_ratio_same_planner"] = {"value": ve[MAIN] / ve[DET], "threshold": 0.75}
+    g["G4_vel_ratio_same_planner"]["pass"] = bool(g["G4_vel_ratio_same_planner"]["value"] <= 0.75)
+    g["G5_repairs"] = diff(runs, mats, n_ep, MAIN, "full_gc") | {"threshold": 0.05}
+    for k in ("G3_detection_same_planner", "G5_repairs"):
+        g[k]["pass"] = bool(g[k]["value"] >= 0.05 and g[k]["ci"][0] > 0)
+    v["pass"] = all(x["pass"] for x in g.values())
+
+===== sed judge_b2.py 1-17 =====
+"""放大计划阶段 B 重做（B-I2R2）的判定：从 t11e2 的 results.json 出发，按预登记的五条门判定。
+
+区间按回合整簇重抽样：三个种子跑的是同一批回合，同一回合在不同种子之间不独立。每次有放回地抽同样多的回合，
+在抽中的回合 × 三个种子上重算统计量；4000 次，每个统计量各用一个新的随机数发生器（种子 0），95% 百分位区间。
+配对胜负：同一种子、同一回合上，A 成功而 B 不成功算 A 胜；只报告。
+点估计按成功数算：差是成功数之差除以总格数，比是成功数之比。这样恰好等于门槛时按「≥」判过，不会因为
+mean(a) − mean(b) 的浮点减法落到门槛下面一档（复核 A43 备注 1）。区间仍按均值之差重抽样，只和 0 比。
+
+五条门（主臂 M = full_gc_bc_at30_lk180_w15）：
+  G1 M / struct90m ≥ 0.85（点估计）；
+  G2 M_shift / M ≥ 0.95（点估计）；
+  G3 同一套规划与相机下比检测：M − full_bc_at30_lk180_w15 ≥ 0.05，且区间下界 > 0；
+  G4 同一套规划与相机下的近处速度误差：M / full_bc_at30_lk180_w15 ≤ 0.75（各种子中位数的平均）；
+  G5 修复本身：M − full_gc ≥ 0.05，且区间下界 > 0。
+
+用法（仓库根目录）：
+    .venv/bin/python reports/V9-DIRECTION-CHECK/B-I2R2/judge_b2.py --results <results.json> --expect b2-final --out <verdict.json>
+
+===== t11e2 守卫与默认值 =====
+74:B2_DEV_NS, B2_FINAL_NS = "dirchk-b2-dev", "dirchk-b2-final"
+78:STAGE_B = ("b-dev", "b-final", "b2-dev", "b2-final")
+1278:    ap.add_argument("--samples", type=int, default=20000)
+1279:    ap.add_argument("--steps", type=int, default=1500)
+1280:    ap.add_argument("--n-train-self", type=int, default=400)
+1281:    ap.add_argument("--n-cal", type=int, default=t5.N_EVAL)
+1283:    ap.add_argument("--vdir", default="t11e1b", help="速度读出的目录（T5 下），取其 ckpt 与 results.json")
+1284:    ap.add_argument("--gdir", default=None, help="盘心回归定位的目录（T5 下，T11g），带 _g 的臂用")
+1285:    ap.add_argument("--v4dir", default=None, help="4 帧速度读出的目录（T5 下，T11e-1e），带 _v4 的臂用")
+1286:    ap.add_argument("--pdir", default=None, help="视觉柱子检测的目录（T5 下，放大计划 A3），带 _vp 的臂用")
+1287:    ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
+1290:                                                     "b2-dev", "b2-final"), default="t11e",
+1333:             "b2-dev": lambda i: setup_episode(i, B2_DEV_NS, 20261134),
+1346:    if args.episodes_from in ("b2-dev", "b2-final"):         # 阶段 B 重做：守卫都在生成回合之前
+1352:            raise RuntimeError("阶段 B 重做的读出目录固定为 --gdir t11g-b、--gcdir t11g3、--vdir t11e1b，不用 --v4dir、--pdir")
+1354:            raise RuntimeError(f"阶段 B 重做的训练与校准规模固定为 --samples 20000 --steps 1500 --n-train-self 400 --n-cal {t5.N_EVAL}")
+1366:    episodes = [setup(i) for i in range(args.episodes)]
+1406:          "b2-dev": B2_DEV_NS, "b2-final": B2_FINAL_NS}[args.episodes_from]
+
+===== sed t11e2.py 1274-1367 =====
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--seeds", default="0,1,2")
+    ap.add_argument("--arms", default=",".join(ARMS))
+    ap.add_argument("--episodes", type=int, default=100)
+    ap.add_argument("--samples", type=int, default=20000)
+    ap.add_argument("--steps", type=int, default=1500)
+    ap.add_argument("--n-train-self", type=int, default=400)
+    ap.add_argument("--n-cal", type=int, default=t5.N_EVAL)
+    ap.add_argument("--skip-repro", action="store_true")
+    ap.add_argument("--vdir", default="t11e1b", help="速度读出的目录（T5 下），取其 ckpt 与 results.json")
+    ap.add_argument("--gdir", default=None, help="盘心回归定位的目录（T5 下，T11g），带 _g 的臂用")
+    ap.add_argument("--v4dir", default=None, help="4 帧速度读出的目录（T5 下，T11e-1e），带 _v4 的臂用")
+    ap.add_argument("--pdir", default=None, help="视觉柱子检测的目录（T5 下，放大计划 A3），带 _vp 的臂用")
+    ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
+    ap.add_argument("--freeze", type=Path, default=None, help="阶段 B final：冻结记录，核对不一致就不跑")
+    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2", "r3", "r4", "r5",
+                                                     "b2-dev", "b2-final"), default="t11e",
+                    help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
+    ap.add_argument("--subset", type=Path, default=None,
+                    help="修复 R5：只跑这些回合，JSON {种子: [回合号]}；每回合的随机数仍按原回合号取，结局可与整段逐回合比")
+    ap.add_argument("--trace-arms", default="", help="修复 R5：这些臂逐步记录，写进 traces.json（只记录，不改行为）")
+    ap.add_argument("--audit", action="store_true", help="修复 R5-b：每步核对规划看见的盘与真盘（只记录，不改行为）")
+    ap.add_argument("--feat", action="store_true", help="修复 R5-c：含 --audit，另把每条已确认跟踪的特征写进 feats.npz（只记录，不改行为）")
+    ap.add_argument("--diagnostic-allow-unpassed-readout", action="store_true",
+                    help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
+    args = ap.parse_args()
+    fh = open(t10.LOCK, "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("m0-worker.lock 忙，退出", flush=True)
+        return 75
+    out = args.out if args.out.is_absolute() else t10.ROOT / args.out
+    out.mkdir(parents=True, exist_ok=True)
+    logf = open(out / "log.txt", "w")
+
+    def log(msg):
+        print(msg, flush=True)
+        logf.write(msg + "\n")
+        logf.flush()
+
+    t0 = time.time()
+    safe0 = t10.SAFE
+    arms = args.arms.split(",")
+    if any(diag_base(a) in PMODE for a in arms) and args.episodes_from not in ("t11d2", "r1", "r3"):   # r3：R4 确认段已用过，修复 R5 诊断
+        raise RuntimeError("定位上限臂只在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
+    if args.diagnostic_allow_unpassed_readout and args.episodes_from != "t11d2":
+        raise RuntimeError("读出没过判据时只能在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
+    setup = {"t11e": setup_episode, "t11d2": t11d2.setup_episode,
+             "t11g3": lambda i: setup_episode(i, T11G3_NS, 20261124),
+             "a3": lambda i: setup_episode(i, A3_NS, 20261125),
+             "a3c": lambda i: setup_episode(i, A3C_NS, 20261128),
+             "b-dev": lambda i: setup_episode(i, B_DEV_NS, 20261126),
+             "b-final": lambda i: setup_episode(i, B_FINAL_NS, 20261127),
+             "r1": lambda i: setup_episode(i, R1_NS, 20261129),
+             "r2": lambda i: setup_episode(i, R2_NS, 20261130),
+             "r3": lambda i: setup_episode(i, R3_NS, 20261131),
+             "r4": lambda i: setup_episode(i, R4_NS, 20261132),
+             "r5": lambda i: setup_episode(i, R5_NS, 20261133),
+             "b2-dev": lambda i: setup_episode(i, B2_DEV_NS, 20261134),
+             "b2-final": lambda i: setup_episode(i, B2_FINAL_NS, 20261135)}[args.episodes_from]
+    if args.episodes_from == "b-final":                    # 登记段：先核对冻结，再生成 final 回合
+        if args.freeze is None:
+            raise RuntimeError("b-final 只能带 --freeze 跑")
+        sys.path.insert(0, str(HERE.parent / "B-I2R"))
+        import b_freeze
+        bad = b_freeze.check(args.freeze if args.freeze.is_absolute() else t10.ROOT / args.freeze)
+        if bad:
+            raise RuntimeError("冻结不一致：" + "；".join(bad))
+        log("[冻结] 一致")
+    if args.episodes_from in STAGE_B and args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError("阶段 B 不允许诊断开关")
+    if args.episodes_from in ("b2-dev", "b2-final"):         # 阶段 B 重做：守卫都在生成回合之前
+        if len(set(arms)) != len(arms) or set(arms) - set(B2_ARMS):
+            raise RuntimeError("阶段 B 重做只跑登记的臂：" + ",".join(B2_ARMS))
+        if args.subset or args.feat or args.audit or args.trace_arms or args.skip_repro:
+            raise RuntimeError("阶段 B 重做不允许 --subset、--feat、--audit、--trace-arms、--skip-repro")
+        if (args.gdir, args.gcdir, args.vdir, args.v4dir, args.pdir) != ("t11g-b", "t11g3", "t11e1b", None, None):   # 复核 A43 备注 2
+            raise RuntimeError("阶段 B 重做的读出目录固定为 --gdir t11g-b、--gcdir t11g3、--vdir t11e1b，不用 --v4dir、--pdir")
+        if (args.samples, args.steps, args.n_train_self, args.n_cal) != (20000, 1500, 400, t5.N_EVAL):
+            raise RuntimeError(f"阶段 B 重做的训练与校准规模固定为 --samples 20000 --steps 1500 --n-train-self 400 --n-cal {t5.N_EVAL}")
+        if args.episodes_from == "b2-final":
+            if set(arms) != set(B2_ARMS) or args.episodes != 300 or args.seeds != "0,1,2":
+                raise RuntimeError("b2-final 要齐九个登记的臂、300 个回合、种子 0,1,2")
+            if args.freeze is None:
+                raise RuntimeError("b2-final 只能带 --freeze 跑")
+            sys.path.insert(0, str(HERE.parent / "B-I2R2"))
+            import b2_freeze
+            bad = b2_freeze.check(args.freeze if args.freeze.is_absolute() else t10.ROOT / args.freeze)
+            if bad:
+                raise RuntimeError("冻结不一致：" + "；".join(bad))
+            log("[冻结] 一致")
+    episodes = [setup(i) for i in range(args.episodes)]
+    train_eps = [W.generate_episode("dirchk-t10-train", i, 6) for i in range(max(40, args.n_train_self))]
+
+===== sed t11e2.py 1377-1392 =====
+    needs_gate = any("_v" in a.replace("_vp", "") for a in arms)                 # T11f 的定位上限臂不用速度读出
+    if needs_gate and not gate_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError(f"{gate_dir} 没有判为成立，按细化不跑 T11e-2")
+    mode4 = (v4_runs.get("verdict", {}).get("adopted") or "v3") if v4_runs else None
+    has_g = any("_g" in a for a in arms)
+    if has_g and not args.gdir:
+        raise RuntimeError("带 _g 的臂要给 --gdir")
+    g_runs = json.loads((HERE.parent / "T5" / args.gdir / "results.json").read_text()) if has_g else None
+    if has_g and not g_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError(f"{args.gdir} 没有判为成立，按细化不跑 T11g-2")
+    has_gc = any("_gc" in a for a in arms)
+    gc_runs = json.loads((HERE.parent / "T5" / args.gcdir / "results.json").read_text()) if has_gc else None
+    if has_gc and not gc_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError(f"{args.gcdir} 没有判为成立，按细化不跑 T11g-3 回路")
+    if has_gc and any(r["gdir"] != args.gdir for r in gc_runs["runs"]):
+        raise RuntimeError(f"{args.gcdir} 用的定位网络不是 {args.gdir}")
+
+===== t5.N_EVAL =====
+36:N_TRAIN, N_EVAL, STEPS = 60, 20, 272
+219:    ap.add_argument("--n-eval", type=int, default=N_EVAL)
+
+===== run_b2.sh 调用行 =====
+5:#      t11e2.py 在生成 final 回合之前还会再核对一次；
+28:  $PY reports/V9-DIRECTION-CHECK/T10/t11e2.py --out $OUT --arms $ARMS --gdir t11g-b --episodes-from b2-final --seeds 0,1,2 \
+
+===== sed run_b2.sh 28-29 =====
+  $PY reports/V9-DIRECTION-CHECK/T10/t11e2.py --out $OUT --arms $ARMS --gdir t11g-b --episodes-from b2-final --seeds 0,1,2 \
+    --episodes 300 --freeze $FREEZE > $D/final.stdout 2>&1 &
+
+===== dev results args =====
+ "args": {
+  "out": "reports/V9-DIRECTION-CHECK/B-I2R2/dev",
+  "seeds": "0,1,2",
+  "arms": "oracle,struct90m,struct90m_lk180_w15,full,full_gc,full_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15_shift,full_gc_bc_at30_lk180_w15_prior",
+  "episodes": "100",
+  "samples": "20000",
+  "steps": "1500",
+  "n_train_self": "400",
+  "n_cal": "20",
+  "skip_repro": "False",
+  "vdir": "t11e1b",
+  "gdir": "t11g-b",
+  "v4dir": "None",
+  "pdir": "None",
+  "gcdir": "t11g3",
+  "freeze": "None",
+  "episodes_from": "b2-dev",
+  "subset": "None",
+  "trace_arms": "",
+  "audit": "False",
+  "feat": "False",
+  "diagnostic_allow_unpassed_readout": "False"
+ }
+
+===== PREREG 状态与判定、守卫、§5、§7 =====
+3:- **状态：** r2，2026-11-25。
+7:    - 点估计按成功数算，让「≥ 门槛」恰好在门槛上也成立；
+12:  2. **G3 怎么定：** 选「检测与修复分两条门」。G3 照原主张只比检测：两边用同一套规划和相机，只换检测，门槛不变（≥ 0.05，且区间下界 > 0）；G4 也这样比。另加 G5，量修复本身：主臂 − full_gc ≥ 0.05，且区间下界 > 0；
+26:- **代码复核：** t11e2 从阶段 B 冻结（83323c3f）到 7a3b0c72 的改动已过非作者复核 A42（grok-q4n8，建议通过，一级抽查后验收）。这次新加的分区、守卫与复现日志的修正，以及本稿、`judge_b2.py`、`b2_freeze.py`、`run_b2.sh`，冻结前另送非作者复核。
+36:- **点估计按成功数算（r2）：**
+46:| G1 | 去掉真值依赖后，合跑仍接近结构化参照 | M / struct90m ≥ 0.85 |
+47:| G2 | 换外观不掉 | M_shift / M ≥ 0.95 |
+48:| G3 | 盘心回归加投票聚类的检测，胜过 T11d-2 的检测（同一套规划与相机） | M − D ≥ 0.05，且区间下界 > 0 |
+49:| G4 | 近处速度更准（同一套规划与相机） | 3 米内速度误差（各种子中位数的平均）：M / D ≤ 0.75 |
+50:| G5 | 被挡检测加限速主动去看，比阶段 B 的主臂强 | M − full_gc ≥ 0.05，且区间下界 > 0 |
+62:  - **状态与检测：** 位姿误差、地图、检测的 3 米内中位与 p90、相邻帧跳动、被挡检测的统计（t11e2 的逐臂输出）。
+88:  - **r2 新加，复核 A43 备注 2：** 读出目录固定为 `--gdir t11g-b`、`--gcdir t11g3`、`--vdir t11e1b`，不用 `--v4dir`、`--pdir`；训练与校准规模固定为 `--samples 20000`、`--steps 1500`、`--n-train-self 400`、`--n-cal 20`；
+107:- 主动去看：已确认跟踪的状态与预测、自建地图、估计位姿。
+134:   - **守卫实测（`guard_check.sh` → `guard_check.txt`）：**
+162:  - **dev：** 约 80 分钟，上限 7200 秒；
+163:  - **final：** 约 12000 秒（3.3 小时），上限 18000 秒（5 小时），由 `run_b2.sh` 执行，超时就停止并记账；
+164:  - **dev 实测：** 4364 秒，在 7200 秒的上限内；
+165:  - **final 按 dev 外推：** 约 11000 秒。这低于 18000 × 0.8 = 14400 秒，上限不调，仍是 18000 秒。
+168:## 7. 已定与待定
+172:- **已过：** 冻结前的非作者复核 A43（grok-p7w2，建议冻结；一级抽查后验收）。
+173:- **待定：** r2 两处修正的非作者确认。
+
+===== git diff PREREG =====
+diff --git a/reports/V9-DIRECTION-CHECK/B-I2R2/PREREG.md b/reports/V9-DIRECTION-CHECK/B-I2R2/PREREG.md
+index 4f9cd11e..8588f158 100644
+--- a/reports/V9-DIRECTION-CHECK/B-I2R2/PREREG.md
++++ b/reports/V9-DIRECTION-CHECK/B-I2R2/PREREG.md
+@@ -1,6 +1,12 @@
+-# 放大计划阶段 B 重做：集成 I2 加被挡检测与限速主动去看的登记确认段（B-I2R2）预登记（草稿 r1）
+-
+-- **状态：** r1，2026-11-25。r0 当天起草，作者是一级 claude；门、臂、回合和预算在 dev 之前定。r1 只填了 dev 实测，在 §5、§6、§7，没改门、臂、回合，也没改预算上限。冻结后本文件不再改动，勘误另写文件。
++# 放大计划阶段 B 重做：集成 I2 加被挡检测与限速主动去看的登记确认段（B-I2R2）预登记（草稿 r2）
++
++- **状态：** r2，2026-11-25。
++  - r0 当天起草，作者是一级 claude；门、臂、回合和预算在 dev 之前定。
++  - r1 只填了 dev 实测，在 §5、§6、§7。
++  - r2 按冻结前复核 A43 的备注做了两处修正，见 §1「判定方法」与 §2「t11e2 的守卫」：
++    - 点估计按成功数算，让「≥ 门槛」恰好在门槛上也成立；
++    - 读出目录与训练规模的检查挪到生成回合之前。
++  - 三版都没改门、门槛、臂、回合和预算上限。冻结后本文件不再改动，勘误另写文件。
+ - **用户决定（2026-11-25）：**
+   1. 把修复链里已确认的两项并入主线，重新登记，重做阶段 B（选「并入重做阶段 B」）；
+   2. **G3 怎么定：** 选「检测与修复分两条门」。G3 照原主张只比检测：两边用同一套规划和相机，只换检测，门槛不变（≥ 0.05，且区间下界 > 0）；G4 也这样比。另加 G5，量修复本身：主臂 − full_gc ≥ 0.05，且区间下界 > 0；
+@@ -27,6 +33,10 @@
+ - 每条门都看三个种子、全部 final 回合上的成功率；
+ - **区间：** 按回合整簇重抽样的 95% 百分位区间，4000 次，每个统计量各用一个随机种子 0 的新发生器。簇是回合：三个种子跑的是同一批回合，彼此不独立；
+ - **配对胜负：** 同一种子、同一回合上，A 成功而 B 不成功算 A 胜。只报告；
++- **点估计按成功数算（r2）：**
++  - 差 = 成功数之差 ÷ 总格数（300 × 3）；比 = 成功数之比。
++  - 为什么：恰好等于门槛（如差 45/900 = 0.05）时按「≥」判过。原来的 mean(a) − mean(b) 在两边都有失败时，约一半这类情况落到 0.05 下面一档，是复核 A43 备注 1；`boundary_check.py` 枚举核对过。
++  - 区间照旧按均值之差重抽样，只和 0 比；
+ - 实现：`reports/V9-DIRECTION-CHECK/B-I2R2/judge_b2.py`。
+ 
+ 记 M = full_gc_bc_at30_lk180_w15（主臂），D = full_bc_at30_lk180_w15（T11d-2 的检测，规划与相机同 M）。
+@@ -75,6 +85,8 @@
+   - **M_shift：** 主臂加外观全换；
+   - **M_prior：** 主臂，但动力学用手写规则。
+ - **t11e2 的守卫**（都在生成回合之前）：`b2-dev`、`b2-final` 只许跑上面九个臂、不许重复；不许 `--subset`、`--feat`、`--audit`、`--trace-arms`、`--skip-repro` 和诊断开关；`b2-final` 要齐九个臂、300 个回合、种子 0,1,2，并带 `--freeze` 核对一致。
++  - **r2 新加，复核 A43 备注 2：** 读出目录固定为 `--gdir t11g-b`、`--gcdir t11g3`、`--vdir t11e1b`，不用 `--v4dir`、`--pdir`；训练与校准规模固定为 `--samples 20000`、`--steps 1500`、`--n-train-self 400`、`--n-cal 20`；
++  - dev 用的就是这些值。原来缺 `--gdir` 要到生成回合之后才报错。
+ - **命令行：**
+   - **dev：** `.venv/bin/python reports/V9-DIRECTION-CHECK/T10/t11e2.py --out reports/V9-DIRECTION-CHECK/B-I2R2/dev --arms oracle,struct90m,struct90m_lk180_w15,full,full_gc,full_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15_shift,full_gc_bc_at30_lk180_w15_prior --gdir t11g-b --episodes-from b2-dev --episodes 100`；
+   - **final：** `caffeinate -i bash reports/V9-DIRECTION-CHECK/B-I2R2/run_b2.sh`，同样九个臂，`--episodes-from b2-final --episodes 300 --seeds 0,1,2 --freeze reports/V9-DIRECTION-CHECK/B-I2R2/FREEZE.json`；
+@@ -119,7 +131,10 @@
+      - 成功率：M 0.900，D 0.857，full_gc 0.820，full 0.813，struct90m 0.880，struct90m_lk180_w15 0.957。
+      - 100 个回合时 G3 的区间半宽约 0.045，G3 在 final 上过不过事先说不准。
+ 2. **冒烟（`smoke/`，T11d-2 的 3 个回合、种子 0，448 秒）：** 新组合的臂（D、M、M_shift、M_prior、struct90m_lk180_w15）都跑通；full 与 T11d-2 前 3 个回合逐回合相同（复现日志改为按回合号比之后的核对，改前长度不同会报「不同」）；种子 0 抄写的 full 循环在前 20 回合上逐回合相同。3 个回合的成功率不作参考。
+-   - **守卫实测（`guard_check.sh` → `guard_check.txt`）：** 11 个违规用例都在生成回合之前报错，日志里都没有 `[data]` 行。
++   - **守卫实测（`guard_check.sh` → `guard_check.txt`）：**
++     - r2 重跑了 20 个违规用例，都在生成回合之前报错，日志里都没有 `[data]` 行；
++     - 原 11 个改为都带 `--gdir t11g-b`，只让被测的那一项违规；
++     - 另加 A43 指出没测的 `--subset`、`--feat`，以及新的读出目录、训练规模和缺 `--gdir` 各用例。
+ 3. **登记规模实测耗时（dev 4364 秒）：**
+    - **生成回合：** 65 秒；
+    - **训练动力学：** 每个种子 317–327 秒；
+@@ -154,7 +169,8 @@
+ 
+ - **已定：** 主臂、九个臂、五条门与门槛（用户 2026-11-25 定 G3、G5 与转速）、dev 与 final 两个新命名空间、预算上限。
+ - **已填：** dev 实测（§5、§6，r1）。
+-- **待定：** 冻结前的非作者复核（A43）。
++- **已过：** 冻结前的非作者复核 A43（grok-p7w2，建议冻结；一级抽查后验收）。
++- **待定：** r2 两处修正的非作者确认。
+ 
+ ## 8. 冻结记录
+ 
+
+===== git diff t11e2 =====
+diff --git a/reports/V9-DIRECTION-CHECK/T10/t11e2.py b/reports/V9-DIRECTION-CHECK/T10/t11e2.py
+index 42c1921f..5a346813 100644
+--- a/reports/V9-DIRECTION-CHECK/T10/t11e2.py
++++ b/reports/V9-DIRECTION-CHECK/T10/t11e2.py
+@@ -1348,6 +1348,10 @@ def main() -> int:
+             raise RuntimeError("阶段 B 重做只跑登记的臂：" + ",".join(B2_ARMS))
+         if args.subset or args.feat or args.audit or args.trace_arms or args.skip_repro:
+             raise RuntimeError("阶段 B 重做不允许 --subset、--feat、--audit、--trace-arms、--skip-repro")
++        if (args.gdir, args.gcdir, args.vdir, args.v4dir, args.pdir) != ("t11g-b", "t11g3", "t11e1b", None, None):   # 复核 A43 备注 2
++            raise RuntimeError("阶段 B 重做的读出目录固定为 --gdir t11g-b、--gcdir t11g3、--vdir t11e1b，不用 --v4dir、--pdir")
++        if (args.samples, args.steps, args.n_train_self, args.n_cal) != (20000, 1500, 400, t5.N_EVAL):
++            raise RuntimeError(f"阶段 B 重做的训练与校准规模固定为 --samples 20000 --steps 1500 --n-train-self 400 --n-cal {t5.N_EVAL}")
+         if args.episodes_from == "b2-final":
+             if set(arms) != set(B2_ARMS) or args.episodes != 300 or args.seeds != "0,1,2":
+                 raise RuntimeError("b2-final 要齐九个登记的臂、300 个回合、种子 0,1,2")
+
+===== git diff judge_b2 =====
+diff --git a/reports/V9-DIRECTION-CHECK/B-I2R2/judge_b2.py b/reports/V9-DIRECTION-CHECK/B-I2R2/judge_b2.py
+index 58bdf00f..4e7af014 100644
+--- a/reports/V9-DIRECTION-CHECK/B-I2R2/judge_b2.py
++++ b/reports/V9-DIRECTION-CHECK/B-I2R2/judge_b2.py
+@@ -3,6 +3,8 @@
+ 区间按回合整簇重抽样：三个种子跑的是同一批回合，同一回合在不同种子之间不独立。每次有放回地抽同样多的回合，
+ 在抽中的回合 × 三个种子上重算统计量；4000 次，每个统计量各用一个新的随机数发生器（种子 0），95% 百分位区间。
+ 配对胜负：同一种子、同一回合上，A 成功而 B 不成功算 A 胜；只报告。
++点估计按成功数算：差是成功数之差除以总格数，比是成功数之比。这样恰好等于门槛时按「≥」判过，不会因为
++mean(a) − mean(b) 的浮点减法落到门槛下面一档（复核 A43 备注 1）。区间仍按均值之差重抽样，只和 0 比。
+ 
+ 五条门（主臂 M = full_gc_bc_at30_lk180_w15）：
+   G1 M / struct90m ≥ 0.85（点估计）；
+@@ -54,9 +56,13 @@ def boot(stat, mats, n_ep):
+     return float(lo), float(hi)
+ 
+ 
++def count(mats, a):
++    return int(mats[a].sum())
++
++
+ def diff(runs, mats, n_ep, a, b):
+     w, l = paired(runs, a, b)
+-    return {"a": a, "b": b, "value": float(mats[a].mean() - mats[b].mean()),
++    return {"a": a, "b": b, "value": (count(mats, a) - count(mats, b)) / mats[a].size,   # 按成功数，见文首
+             "ci": boot(lambda m: m[a].mean() - m[b].mean(), mats, n_ep), "paired": [w, l]}
+ 
+ 
+@@ -82,9 +88,9 @@ def judge(res: dict, expect: str) -> dict:
+     v = {"expect": expect, "n_seeds": len(runs), "n_episodes": n_ep, "success": s, "outcomes": rate, "vel_err": ve,
+          "repro_t11d2_full_first20": [r.get("repro_t11d2_full_first20") for r in runs], "gates": {}, "report": {}}
+     g = v["gates"]
+-    g["G1_ratio_struct"] = {"value": s[MAIN] / s[ST], "ci": boot(lambda m: m[MAIN].mean() / m[ST].mean(), mats, n_ep), "threshold": 0.85}
++    g["G1_ratio_struct"] = {"value": count(mats, MAIN) / count(mats, ST), "ci": boot(lambda m: m[MAIN].mean() / m[ST].mean(), mats, n_ep), "threshold": 0.85}
+     g["G1_ratio_struct"]["pass"] = bool(g["G1_ratio_struct"]["value"] >= 0.85)
+-    g["G2_ratio_shift"] = {"value": s[SH] / s[MAIN], "ci": boot(lambda m: m[SH].mean() / m[MAIN].mean(), mats, n_ep), "threshold": 0.95}
++    g["G2_ratio_shift"] = {"value": count(mats, SH) / count(mats, MAIN), "ci": boot(lambda m: m[SH].mean() / m[MAIN].mean(), mats, n_ep), "threshold": 0.95}
+     g["G2_ratio_shift"]["pass"] = bool(g["G2_ratio_shift"]["value"] >= 0.95)
+     g["G3_detection_same_planner"] = diff(runs, mats, n_ep, MAIN, DET) | {"threshold": 0.05}
+     g["G4_vel_ratio_same_planner"] = {"value": ve[MAIN] / ve[DET], "threshold": 0.75}
+@@ -104,9 +110,9 @@ def judge(res: dict, expect: str) -> dict:
+         rp[key] = diff(runs, mats, n_ep, a, b)
+         rp[key]["collision_delta"] = rate[a]["collision"] - rate[b]["collision"]
+         rp[key]["timeout_delta"] = rate[a]["timeout"] - rate[b]["timeout"]
+-    rp["main_over_oracle"] = s[MAIN] / s["oracle"]
+-    rp["struct_over_oracle"] = s[ST] / s["oracle"]
+-    rp["main_over_structw"] = s[MAIN] / s[STW]
++    rp["main_over_oracle"] = count(mats, MAIN) / count(mats, "oracle")
++    rp["struct_over_oracle"] = count(mats, ST) / count(mats, "oracle")
++    rp["main_over_structw"] = count(mats, MAIN) / count(mats, STW)
+     rp["look_frac"] = {a: float(np.mean([r[a].get("look_frac", float("nan")) for r in runs])) for a in (DET, MAIN, SH, PR, STW)}
+     rp["lag_frac"] = {a: float(np.mean([r[a].get("lag_frac", float("nan")) for r in runs])) for a in (DET, MAIN, SH, PR, STW)}
+     return v
+
+===== git diff BOARD =====
+diff --git a/reports/V9-DIRECTION-CHECK/BOARD.md b/reports/V9-DIRECTION-CHECK/BOARD.md
+index c459cb6c..7abd9547 100644
+--- a/reports/V9-DIRECTION-CHECK/BOARD.md
++++ b/reports/V9-DIRECTION-CHECK/BOARD.md
+@@ -3275,7 +3275,7 @@ T5c、T6c、T9、T10 都是探索，判据开跑前写进本板；架构改写
+   - **新加 G5：** M − full_gc ≥ 0.05 且区间下界 > 0，量修复本身；转速每步 15°。
+ - **门：** G1 M / struct90m ≥ 0.85；G2 M_shift / M ≥ 0.95；G3、G4、G5 见上。区间按回合整簇重抽样，4000 次，随机种子 0。
+ - **臂（9 个）：** oracle、struct90m、struct90m_lk180_w15（只报告）、full（只报告）、full_gc、D、M、M_shift、M_prior。
+-- **回合：** dev `dirchk-b2-dev` 100 个（[20261134, i]），final `dirchk-b2-final` 300 个（[20261135, i]），3 个种子；两个都没用过。
++- **回合：** dev `dirchk-b2-dev` 100 个（[20261134, i]），final `dirchk-b2-final` 300 个（[20261135, i]），3 个种子；开稿时两个都没用过；dev 已于 11-25 跑过，final 未用。
+ - **预算：** dev 实测 4364 秒；final 按 dev 外推约 11000 秒，上限 18000 秒不变。
+ - **dev（`B-I2R2/dev/`，不算证据、不改门）：**
+   - oracle 1.00，9 个臂都跑完，复现一致；
+@@ -3661,3 +3661,8 @@ T5c、T6c、T9、T10 都是探索，判据开跑前写进本板；架构改写
+     - dev 在 `dirchk-b2-dev` 100 个回合 × 3 个种子上跑了 4364 秒，oracle 1.00；结果写进 r1，没改门。
+     - dev 读数（不算证据）：G3 +0.043 [+0.000, +0.090]，不到 0.05，其余四条门都过。
+     - 下一步：A43 验收后冻结，再跑 final（约 3.1 小时）。
++    - 非作者复核 A43（grok-p7w2，`review/A43/`）：建议冻结，一级抽查后验收。dev 复算与已发布 verdict 逐位相同，manifest 重跑同为 c317622f…。
++    - 按 A43 的两条备注修正，预登记记为 r2，门与门槛不变：
++      - 点估计按成功数算，恰好在门槛上判过。原来两边都有失败、差恰好 45/900 时，856 种情况里有 443 种落到 0.05 下面；
++      - t11e2 的读出目录与训练规模守卫挪到生成回合之前；守卫用例扩到 20 个，都在生成前报错。
++    - 修正送非作者确认后冻结。
+
+===== A43 备注 =====
+39:- 计数差恰好 15 格、两边成功率分别是 255/300 和 240/300 时，`mean(M) − mean(D)` 是 `0.04999999999999993`，低于字面 0.05，下界仍大于 0，门不过。只在一边少 15 个成功时，差值是 `0.050000000000000044`，过。final 规模上只在一边少 45 个成功（45/900）也是这个略大于 0.05 的浮点，过。比较符没有用错；落在 0.05 正下方的是这种两边都有失败时的减法。两条脚本在这个点上一致。阶段 B 的 `judge_b` 也是 `mean(a) − mean(b)`。
+51:守卫在 `episodes = [setup(i) ...]`（1362 行）之前，1346–1361 行：臂必须来自白名单且不许重复；不许 `--subset`、`--feat`、`--audit`、`--trace-arms`、`--skip-repro`；`b2-final` 要九个臂齐、300 回合、种子字符串正好是 `0,1,2`，并且带 `--freeze`，由 `b2_freeze.check` 核对。`dirchk-b2-final` 只出现在 `episodes-from == b2-final` 的那一项。别的 `--episodes-from` 进不了这个命名空间。
+53:`guard_check.txt` 的 11 个用例都在生成前报错，日志里没有 `[data]`。覆盖了：臂不齐、臂名不在名单、重复臂、`--skip-repro`、`--trace-arms`、`--audit`、诊断开关、final 不带冻结、回合数不对、种子不对、冻结文件不存在。没有覆盖、但代码在同一处拒绝的是 `--subset` 和 `--feat`。诊断开关实际先被 1320 行的「只能在 t11d2」拦住，到不了后面那句「阶段 B 不允许诊断开关」；两种走法都在生成之前停。
+55:`--gdir` 和聚类判据的检查在 1377–1386 行，已经过了 `setup`。九个臂里有 `_gc`，缺 `--gdir` 会在回合生成之后才抛错。那时若 b2 守卫和冻结核对都已通过，生成的是登记的那 300 个 `dirchk-b2-final`，不是另一套回合。`run_b2.sh` 总会带 `--gdir t11g-b`。这不是一条改命名空间或改回合数的旁路。
+57:复现日志（1564–1568 行）：`max(idx) < len(refo)` 时按回合号比；回合数大于 100，或 `--subset` 里有下标 ≥ 100，就跳过、不报错。`a43_static.py` 用同一条件对过：前 20 个、整段 100 个、子集 `[0,5,99]` 会比；101 个和含 100 的子集会跳过。
+101:## 不改代码的备注
+103:1. 计数差恰好 15/300、两边都有失败时，差值会落到 0.05 下面一档，门不过。见第 2 节。不建议为了这个去改已经和阶段 B 对齐的 `mean(a) − mean(b)`。
+104:2. 缺 `--gdir` 的报错在 `setup` 之后。`run_b2.sh` 会带上 `--gdir`。若要和「所有检查都在生成之前」字面一致，可以把 `--gdir` 的要求挪到 1362 行之前。不挡冻结。
+105:3. `guard_check.txt` 没有 `--subset` 和 `--feat` 两条。代码在 1349 行拒绝它们。
+
+===== sed A43 101-105 =====
+## 2. 独立复算
+
+`a43_recompute.py` 不 import `judge_b2`、`judge_b`、`r*_read`。它自己做矩阵、配对和重抽样，再另起进程跑 `judge_b2.py` 比 JSON。输出在 `evidence/recompute.stdout`，`recompute_summary.json` 的 `mismatches` 是空的。
+
+合成数据上五条门的点估计、区间、配对和 pass，以及只报告各项的点估计和区间，都逐位相同。门槛：
+
+- G1 在 255/300 上等于 0.85，过；254/300 不过。
+- G2 在 285/300 上等于 0.95，过。
+- G4 在 0.75 上过；比 0.75 高 1 ulp 不过。
+- G3、G5：计数差 16/300 且下界 > 0 时过；点估计 0.0533 但下界是 −0.013 时不过（`>` 不是 `>=`）。
+- 计数差恰好 15 格、两边成功率分别是 255/300 和 240/300 时，`mean(M) − mean(D)` 是 `0.04999999999999993`，低于字面 0.05，下界仍大于 0，门不过。只在一边少 15 个成功时，差值是 `0.050000000000000044`，过。final 规模上只在一边少 45 个成功（45/900）也是这个略大于 0.05 的浮点，过。比较符没有用错；落在 0.05 正下方的是这种两边都有失败时的减法。两条脚本在这个点上一致。阶段 B 的 `judge_b` 也是 `mean(a) − mean(b)`。
+
+dev（`--expect b2-dev`）与 `judge_b2.py`、已有的 `dev/verdict.json` 都逐位相同。`results.json` 的 SHA-256 是 `39e09dd7cd4e44a8c469131629637029e49648b51a0131bd3178caef8acbea5f`，`verdict.json` 是 `65d0dc5a6cedacce3eeaa032d2d9420acf8e4a0a6c664afcacbbb9024dd24b31`，和预登记里的前后缀一致。
+
+dev 读数（不算证据）：G1 1.0227 过，G2 1.0370 过，G3 +0.04333 区间 [0.0, 0.0900] 配对 25 比 12 不过（下界就是 0，不是一个印成 0.000 的正数），G4 0.486 过，G5 +0.08000 区间 [0.0300, 0.130] 配对 43 比 19 过。与预登记 §5 的四舍五入一致。
+
+**结论：通过。**
+## 不改代码的备注
+
+1. 计数差恰好 15/300、两边都有失败时，差值会落到 0.05 下面一档，门不过。见第 2 节。不建议为了这个去改已经和阶段 B 对齐的 `mean(a) − mean(b)`。
+2. 缺 `--gdir` 的报错在 `setup` 之后。`run_b2.sh` 会带上 `--gdir`。若要和「所有检查都在生成之前」字面一致，可以把 `--gdir` 的要求挪到 1362 行之前。不挡冻结。
+3. `guard_check.txt` 没有 `--subset` 和 `--feat` 两条。代码在 1349 行拒绝它们。
+
+===== guard_check.txt 用例头 =====
+1:# 2026-11-25T20:14:17Z t11e2 6c014e24a22f
+2:== --gdir t11g-b --episodes-from b2-final --arms full
+3:RuntimeError: b2-final 要齐九个登记的臂、300 个回合、种子 0,1,2
+4:exit 1；日志里的 [data] 行（生成过回合才有）：0
+5:== --gdir t11g-b --episodes-from b2-dev --arms full,full_gc_bc_at30_lk90
+6:RuntimeError: 阶段 B 重做只跑登记的臂：oracle,struct90m,struct90m_lk180_w15,full,full_gc,full_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15_shift,full_gc_bc_at30_lk180_w15_prior
+7:exit 1；日志里的 [data] 行（生成过回合才有）：0
+8:== --gdir t11g-b --episodes-from b2-dev --arms full,full --episodes 1
+9:RuntimeError: 阶段 B 重做只跑登记的臂：oracle,struct90m,struct90m_lk180_w15,full,full_gc,full_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15_shift,full_gc_bc_at30_lk180_w15_prior
+10:exit 1；日志里的 [data] 行（生成过回合才有）：0
+11:== --gdir t11g-b --episodes-from b2-dev --arms full --skip-repro
+12:RuntimeError: 阶段 B 重做不允许 --subset、--feat、--audit、--trace-arms、--skip-repro
+13:exit 1；日志里的 [data] 行（生成过回合才有）：0
+14:== --gdir t11g-b --episodes-from b2-dev --arms full --trace-arms full
+15:RuntimeError: 阶段 B 重做不允许 --subset、--feat、--audit、--trace-arms、--skip-repro
+16:exit 1；日志里的 [data] 行（生成过回合才有）：0
+17:== --gdir t11g-b --episodes-from b2-dev --arms full --audit
+18:RuntimeError: 阶段 B 重做不允许 --subset、--feat、--audit、--trace-arms、--skip-repro
+19:exit 1；日志里的 [data] 行（生成过回合才有）：0
+20:== --gdir t11g-b --episodes-from b2-dev --arms full --diagnostic-allow-unpassed-readout
+21:RuntimeError: 读出没过判据时只能在 T11d-2 的回合上做诊断，新回合留给 T11e-2
+22:exit 1；日志里的 [data] 行（生成过回合才有）：0
+23:== --gdir t11g-b --episodes-from b2-final --arms oracle,struct90m,struct90m_lk180_w15,full,full_gc,full_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15_shift,full_gc_bc_at30_lk180_w15_prior --episodes 300
+24:RuntimeError: b2-final 只能带 --freeze 跑
+25:exit 1；日志里的 [data] 行（生成过回合才有）：0
+26:== --gdir t11g-b --episodes-from b2-final --arms oracle,struct90m,struct90m_lk180_w15,full,full_gc,full_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15_shift,full_gc_bc_at30_lk180_w15_prior --episodes 30 --freeze /var/folders/zv/vypfm1y977x338zzyccqx3br0000gn/T/tmp.f3AE8yLd1d/x.json
+27:RuntimeError: b2-final 要齐九个登记的臂、300 个回合、种子 0,1,2
+28:exit 1；日志里的 [data] 行（生成过回合才有）：0
+29:== --gdir t11g-b --episodes-from b2-final --arms oracle,struct90m,struct90m_lk180_w15,full,full_gc,full_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15_shift,full_gc_bc_at30_lk180_w15_prior --episodes 300 --seeds 0,1 --freeze /var/folders/zv/vypfm1y977x338zzyccqx3br0000gn/T/tmp.f3AE8yLd1d/x.json
+30:RuntimeError: b2-final 要齐九个登记的臂、300 个回合、种子 0,1,2
+31:exit 1；日志里的 [data] 行（生成过回合才有）：0
+32:== --gdir t11g-b --episodes-from b2-final --arms oracle,struct90m,struct90m_lk180_w15,full,full_gc,full_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15_shift,full_gc_bc_at30_lk180_w15_prior --episodes 300 --freeze /var/folders/zv/vypfm1y977x338zzyccqx3br0000gn/T/tmp.f3AE8yLd1d/missing.json
+33:FileNotFoundError: [Errno 2] No such file or directory: '/var/folders/zv/vypfm1y977x338zzyccqx3br0000gn/T/tmp.f3AE8yLd1d/missing.json'
+34:exit 1；日志里的 [data] 行（生成过回合才有）：0
+35:== --gdir t11g-b --episodes-from b2-dev --arms full --subset /var/folders/zv/vypfm1y977x338zzyccqx3br0000gn/T/tmp.f3AE8yLd1d/subset.json
+36:RuntimeError: 阶段 B 重做不允许 --subset、--feat、--audit、--trace-arms、--skip-repro
+37:exit 1；日志里的 [data] 行（生成过回合才有）：0
+38:== --gdir t11g-b --episodes-from b2-dev --arms full --feat
+39:RuntimeError: 阶段 B 重做不允许 --subset、--feat、--audit、--trace-arms、--skip-repro
+40:exit 1；日志里的 [data] 行（生成过回合才有）：0
+41:== --gdir t11g-b --episodes-from b2-dev --arms full --gcdir t11g-b
+42:RuntimeError: 阶段 B 重做的读出目录固定为 --gdir t11g-b、--gcdir t11g3、--vdir t11e1b，不用 --v4dir、--pdir
+43:exit 1；日志里的 [data] 行（生成过回合才有）：0
+44:== --gdir t11g-b --episodes-from b2-dev --arms full --vdir t11e1
+45:RuntimeError: 阶段 B 重做的读出目录固定为 --gdir t11g-b、--gcdir t11g3、--vdir t11e1b，不用 --v4dir、--pdir
+46:exit 1；日志里的 [data] 行（生成过回合才有）：0
+47:== --gdir t11g-b --episodes-from b2-dev --arms full --pdir a3
+48:RuntimeError: 阶段 B 重做的读出目录固定为 --gdir t11g-b、--gcdir t11g3、--vdir t11e1b，不用 --v4dir、--pdir
+49:exit 1；日志里的 [data] 行（生成过回合才有）：0
+50:== --gdir t11g-b --episodes-from b2-dev --arms full --samples 100
+51:RuntimeError: 阶段 B 重做的训练与校准规模固定为 --samples 20000 --steps 1500 --n-train-self 400 --n-cal 20
+52:exit 1；日志里的 [data] 行（生成过回合才有）：0
+53:== --gdir t11g-b --episodes-from b2-dev --arms full --n-cal 5
+54:RuntimeError: 阶段 B 重做的训练与校准规模固定为 --samples 20000 --steps 1500 --n-train-self 400 --n-cal 20
+55:exit 1；日志里的 [data] 行（生成过回合才有）：0
+56:==  --episodes-from b2-dev --arms full
+57:RuntimeError: 阶段 B 重做的读出目录固定为 --gdir t11g-b、--gcdir t11g3、--vdir t11e1b，不用 --v4dir、--pdir
+58:exit 1；日志里的 [data] 行（生成过回合才有）：0
+59:==  --episodes-from b2-final --arms oracle,struct90m,struct90m_lk180_w15,full,full_gc,full_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15_shift,full_gc_bc_at30_lk180_w15_prior --episodes 300 --freeze /var/folders/zv/vypfm1y977x338zzyccqx3br0000gn/T/tmp.f3AE8yLd1d/x.json
+60:RuntimeError: 阶段 B 重做的读出目录固定为 --gdir t11g-b、--gcdir t11g3、--vdir t11e1b，不用 --v4dir、--pdir
+61:exit 1；日志里的 [data] 行（生成过回合才有）：0
+
+===== t11e2 sha =====
+6c014e24a22f78e039e2cf319b0ec157e61085fa8cbd492c03a930189f3ca6e0  reports/V9-DIRECTION-CHECK/T10/t11e2.py
+
+===== 旧代码 gdir 在 episodes 之后（4b853827）=====
+74:B2_DEV_NS, B2_FINAL_NS = "dirchk-b2-dev", "dirchk-b2-final"
+78:STAGE_B = ("b-dev", "b-final", "b2-dev", "b2-final")
+1290:                                                     "b2-dev", "b2-final"), default="t11e",
+1333:             "b2-dev": lambda i: setup_episode(i, B2_DEV_NS, 20261134),
+1346:    if args.episodes_from in ("b2-dev", "b2-final"):         # 阶段 B 重做：守卫都在生成回合之前
+1362:    episodes = [setup(i) for i in range(args.episodes)]
+1379:        raise RuntimeError("带 _g 的臂要给 --gdir")
+1402:          "b2-dev": B2_DEV_NS, "b2-final": B2_FINAL_NS}[args.episodes_from]
