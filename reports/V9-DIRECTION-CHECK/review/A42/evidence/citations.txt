@@ -1,0 +1,508 @@
+===== git log 83323c3f..7a3b0c72 -- t11e2.py =====
+7a3b0c72 R7-b design (before running): camera turn-rate limit _lk180_w{w} (neck angle relative to the body turns at most w deg per step, body still turns freely), w 15/30/45/90; smoke on T11d-2 picks the slowest passing w, confirm on fresh dirchk-r5-eval [20261133, i]; r7b_read.py and neck unit test committed before the smoke; w180 equals unlimited on 20 episodes
+1987cfb9 R7 design (before running): active looking _lk{L} (camera decoupled from motion, turns toward the earliest blocking track out of view, L 45/90/180), struct90m_lk reference; r7_read.py and gaze unit test committed before the smoke; lk0 equivalence check passes
+ec7bdd60 R6 design (before running): plan by the tracker's ensemble members (_pm{p}), smoke on T11d-2 with p* 0.10/0.25/0.50, confirm on fresh dirchk-r4-eval; r6_read.py committed before the run
+fef7b5b9 R5-b result (track keep/drop is the main cause of extra steps: bc - _gp = +5.06 of +7.95) and R5-c design (before running): which of the agent's own track features separate the extra tracks
+5156a5a4 R5-b: store audit counts as plain ints (the first run crashed writing results.json after seed 0; behaviour unchanged)
+73243161 Repair R5 result and R5-b design (before running)
+d4e074b5 Repair R5 design (before running): where the timeouts of full_gc_bc_at30 get stuck
+6610e913 Repair R4 smoke 1 (T11d-2 seed 0, 749 s): full_gc identical to the R3 smoke and the full repro passes, but detection fails: only 22% of tested true blocks reach p0 > 0.5 (0/16 at step 0.075, 11/34 at 0.15) with no false p0 > 0.5 on 3968 moves; one-step innovation noise (median 0.065) is the size of the step; R4-b (_bc) keeps the likelihood ratio and replaces the fixed prior with a clearance prior from the agent's own map, pose and P: Phi((r + 0.3 - d) / sqrt(P + pillar var)) per mapped pillar and Phi((0.3 - wall distance) / sqrt(P)) per wall, combined and clipped to [0.001, 0.999]; smoke 2 on the same episodes before any fresh namespace
+91b6a5da Repair R4 design (before the smoke result): _bd{n} tests, after every move, whether the agent was blocked, using only the structured pillar observations of the next step fused against the self-built map; moved (mean a_est, var P + R) vs blocked (mean a_est - cmd, var P - 0.02^2 + R) with prior n/1000, then collapses the two into one Gaussian before the usual pose fix; pillar observations are now generated first and fused second with unchanged RNG order; adds r3 episodes (dirchk-r3-eval, [20261131, i]) for the confirmation; smoke on T11d-2 seed 0 must show full_gc identical to the R3 smoke, >= 70% of tested true blocks with p0 > 0.5, and false p0 > 0.5 on moves at most a fifth of the true blocks
+57102eea Repair R3 design (before running): where the near-goal pose-error tail comes from; t11e2 records blocks per episode, longest blocked run, end-state distances and steps since the last block, and gains two diagnosis-only tokens: _bk (ideal contact sensing, the estimate and P roll back when blocked) and _mp (ideal map, pose fixes against the true pillar positions while the self-built map still drives planning); smokes on T11d-2 seed 0: full_gc matches R2 calibration episode by episode, _bk arms match their non-_bk twins on every unblocked episode, blocks barely move the tail (p99 0.249 -> 0.252) while the ideal map calibrates P (err/sqrtP median 1.14, p99 3.22, 1.9% beyond the 3 sqrtP margin); diagnosis on dirchk-r1-eval with full_gc, full_gc_bk_at30, full_gc_mp_at30, full_gc_mp_bk_at30, each a main source if it reaches half of the pose-plus-tolerance share (0.013) with CI lower > 0; r3_read.py committed before the run
+68e5776f Repair R2 design (before running): reach tolerance clip(0.4 - k*sqrt(P), 0.15, 0.4) with the tie-break kept (_at{10k}), plus _r40t (fixed 0.4) for diagnosis; plan_tol matches t11a.plan and t10.plan on 376 random states; calibration smoke on 100 T11d-2 episodes: near-goal pose error median 0.077 / p90 0.168 / p99 0.249, P is overconfident (err/sqrtP median 1.70, p99 6.73 vs 1.18 / 3.03 if calibrated), fixed 0.4 on estimated pose fails (0.67, timeout 0.11, 1:19); diagnosis on dirchk-r1-eval picks k in {2, 3} and sizes pose+tolerance, confirmation on fresh dirchk-r2-eval [20261130, i] with CI lower > 0 and timeout +0.01 at most; r2_read.py committed; summary bug (min on array, exceed margin) fixed before the calibration rerun
+0035aa90 Repair R1-c design (before running): the R1 residual struct90m - all-five +0.022 traced to two differences the five privileges did not cover - the main loop plans with t11a.plan (reach 0.15, plus a 0.01 straight-line tie-break) while struct90m uses t10.plan (reach 0.4), and the main loop adds sigma 0.02 actuation noise (blocked moves) while struct90m moves noiselessly; t11e2 gains _pl / _nn / _eq diagnostic tokens (_eq aligns the random stream with run_struct, only with _tp and _km); smoke on the first 20 T11d-2 episodes: all-five + _pl_nn_eq matches struct90m episode by episode and the copied full loop still matches T11d-2; reading rules and r1c_read.py committed before the 300 x 3 run
+279cf447 t11e2: add r1 to the namespace label map (the first R1 launch crashed with KeyError right after building episodes, before any arm ran)
+22115d82 Repair R1 design (before running): split the 0.070 struct90m - full_gc gap on a fresh 300-episode namespace dirchk-r1-eval [20261129, i], one privilege swapped at a time from full_gc (true pose, structured detection, simulator-label dynamics _ms, known map _km) plus an all-five arm with the 7 m tracker region (_r7) to check the list is complete; reading rules fixed in BOARD; t11e2 gains the _ms/_km/_r7 tokens and lets _tp sit mid-name (old arms reproduce A2 and the T11d-2 copy check); r1_read.py applies the reading rules
+
+===== diag_base / tokens =====
+86:def clear_prior(a, P, est_map):
+96:DIAG_TOKENS = ("_tp", "_ms", "_km", "_r7", "_pl", "_nn", "_eq", "_bk", "_mp")   # 诊断记号，可叠加；去掉后才是定位上限臂（PMODE）的名字
+107:def diag_base(arm: str) -> str:
+108:    for t in DIAG_TOKENS + ("_r40t",):
+272:def choose_gaze(tracker, a, a_next, fwd, pref, chosen, pred, lim):
+294:def neck_step(n, body, gaze, w):
+302:def plan_tol(a, goal, field, pillars, pred, reach, tie=True):
+
+===== run_full token gates =====
+    vel = "_v" in arm.replace("_vp", "")                 # _vp（视觉柱子）不是速度读出
+    use4 = "_v4" in arm
+    rec = {"near": 0, "trk": [], "cf": [], "pose_err": [], "n_det": 0, "n_vel": 0, "vel_read_err": [],
+           "n_vel4": 0, "vel_read_err4": [], "det_err": [], "blocked": 0, "n_pose_fix": 0}
+    last_h = None
+    true_pil = ep.pillars
+    a_true = start.copy()
+    a_est, P = start.copy(), 0.0
+    heading = math.atan2(goal[1] - start[1], goal[0] - start[0])
+    body, neck = heading, 0.0                             # 修复 R7-b：身体朝向与脖子角
+    est_map: list[list] = []
+    sig_c, sig_s = sig_table
+    tp = "_tp" in arm                                     # 放大计划 A2：每步把估计位姿换成真值位姿（诊断）
+    km = "_km" in arm                                     # 修复 R1：规划和跟踪器用已知的全部柱子（位姿修正仍用自建地图）
+    r7 = "_r7" in arm                                     # 修复 R1：跟踪区域换成 struct90m 的 7 米
+    pl = "_pl" in arm                                     # 修复 R1-c：规划用 t10.plan
+    nn = "_nn" in arm                                     # 修复 R1-c：真实移动不加执行噪声
+    eq = "_eq" in arm                                     # 修复 R1-c：与 run_struct 对齐随机数流
+    r40t = "_r40t" in arm                                 # 修复 R2：到达容差固定 0.4，保留平手项
+    mk = re.search(r"_at(\d+)", arm)                      # 修复 R2：到达容差随位姿方差调整
+    at_k = int(mk.group(1)) / 10 if mk else None
+    rec["pose_cal"] = []                                  # 修复 R2：离目标（估计）1.5 米内的 (估计离目标, 位姿误差, √P)
+    bk = "_bk" in arm                                     # 修复 R3 诊断：被真柱子挡住时估计位姿也不走（理想的碰触感知）
+    mp = "_mp" in arm                                     # 修复 R3 诊断：位姿修正用柱子的真实位置（理想地图，只用于修正；自建地图照建、照用于规划）
+    rec["pose_blk"] = []                                  # 修复 R3：同 pose_cal 的步，(位姿误差, 离上次被挡的步数；没被挡过记 -1)
+    blk_t, blk_run, blk_max = -1, 0, 0                    # 修复 R3：上次被挡的步、连着被挡的步数、最长连续
+    rec["first_blk"] = -1
+    gp = "_gp" in arm                                     # 修复 R5-b 诊断：理想的跟踪取舍
+    tt = "_tt" in arm                                     # 修复 R5-b 诊断：理想的跟踪状态
+    if (gp or tt) and vel:
+        raise ValueError("_gp、_tt 不与速度读出同用")
+    mpm = re.search(r"_pm(\d+)", arm)                     # 修复 R6：按成员分布规划，p* = n / 100
+    pstar = int(mpm.group(1)) / 100 if mpm else None
+    if pstar is not None and not (0 < pstar < 1 and at_k is not None and not (gp or tt or vel)):
+        raise ValueError("_pm 的 p* 要在 (0, 1) 内，只接在 _at 臂上，不与 _gp、_tt、速度读出同用")
+    mlk = re.search(r"_lk(\d+)", arm)                     # 修复 R7：主动去看，相机最多偏离走的方向 L 度
+    lk = math.radians(int(mlk.group(1))) if mlk else None
+    if lk is not None and not (int(mlk.group(1)) <= 180 and at_k is not None and pstar is None and not (gp or tt or vel)):
+        raise ValueError("_lk 的 L 要在 [0, 180] 内，只接在 _at 臂上，不与 _pm、_gp、_tt、速度读出同用")
+    rec["n_look"] = 0
+    mw = re.search(r"_w(\d+)", arm)                       # 修复 R7-b：脖子每步最多转 w 度（只接在 _lk 上）
+    wl = math.radians(int(mw.group(1))) if mw else None
+    if wl is not None and not (lk is not None and 1 <= int(mw.group(1)) <= 180):
+        raise ValueError("_w 的 w 要在 [1, 180] 内，只接在 _lk 臂上")
+    rec["n_lag"] = 0
+    mbd = re.search(r"_bd(\d+)", arm)                     # 修复 R4：被挡检测，先验 π = n / 1000
+    bd_pi = int(mbd.group(1)) / 1000 if mbd else None
+    if bd_pi is not None and not 0 < bd_pi < 1:
+        raise ValueError("_bd 的先验要在 (0, 1) 内")
+    bc = "_bc" in arm                                     # 修复 R4-b：同 _bd，先验按指令终点离自建地图障碍的余隙算
+    if bc and bd_pi is not None:
+        raise ValueError("_bc 与 _bd 只取一个")
+    if bc:
+        bd_pi = BC_FLOOR                                  # 占位，真正的先验每步按余隙算（last_pi）
+    last_pi = None
+    if bd_pi is not None and bk:
+        raise ValueError("_bd 不与 _bk 同用")
+
+===== tracker.pillars and plan / gaze / neck =====
+        if km:                                            # 修复 R1：已知地图，只换规划与跟踪器用的柱子
+            used_map = [list(c) for c in true_pil]
+        pillars = tuple((m[0], m[1], m[2]) for m in used_map)
+        tracker.pillars = t11a.pad_pillars(pillars)
+        pose_var[0] = P
+        if vel:
+            z, zv, rr = det(a_true, a_est, heading, truth, true_pil, ego_disp)
+            src = det.src if use4 else [None if v is None else "v2" for v in zv]
+            sv = [sigv4_fn(r) if sr == "v4" else sigv_fn(r) for r, sr in zip(rr, src)]
+            rec["n_det"] += len(z); rec["n_vel"] += sum(v is not None for v in zv)
+            rec["n_vel4"] += sum(sr == "v4" for sr in src)
+            tm = truth - a_true + a_est
+            for q, v, sr in zip(z, zv, src):
+                if v is None:
+                    continue
+                d = np.linalg.norm(tm - q, axis=-1); j = int(np.argmin(d))
+                if d[j] <= t11c2.COVER_D and np.linalg.norm(truth[j] - a_true) <= t11c2.COVER_R:
+                    e_ = float(np.linalg.norm(v - ep.steps[t].velocities[j]))
+                    rec["vel_read_err"].append(e_)
+                    if sr == "v4":
+                        rec["vel_read_err4"].append(e_)
+            tracker.step(z, a_est, heading, zv, sv)
+        else:
+            if gmode:
+                z = det.to_map(discs_cam, a_est, heading) if vp else det(a_true, a_est, heading, truth, true_pil)
+            elif pmode == "detstruct":
+                z = t11c2.detect90(a_true, heading, truth, true_pil, rng)
+                if not eq:
+                    z = z - a_true + a_est
+            else:
+                z = t11d.vis_detect(det, a_true, a_est, heading, truth, true_pil)
+                if pmode:
+                    z = sharpen(z, truth - a_true + a_est, pmode, rng)
+            log_det_err(rec, z, truth, a_true, a_est, 0.0 if last_h is None else abs(E.wrap(heading - last_h)), t)
+            last_h = heading
+            tracker.step(z, a_est, heading)
+        prev_near = record(tracker, rec, t, ep, a_true, a_est, cf_models)
+        pred = tracker.predict(t10.H)
+        if AUDIT or gp or tt:                             # 修复 R5-b：真盘换到估计坐标系里与跟踪比
+            tm_ = truth - a_true + a_est
+            if AUDIT:
+                mt_ = audit_tracks(tracker, tm_, a_est, heading, rec)
+                if FEAT:                                  # 修复 R5-c：只记录
+                    tag_births(tracker, tm_)
+                    feat_tracks(tracker, tm_, a_est, heading, t, pred, mt_, rec)
+            else:
+                ks_ = tracker.confirmed()
+                mt_ = match_tracks(tracker.P[:, ks_].mean(0) if ks_ else np.zeros((0, 2)), tm_)
+            if tt:
+                js_ = [j for _, j in mt_]
+                if js_:
+                    p_, v_ = tm_[js_][None], np.asarray(ep.steps[t].velocities, float)[js_][None]
+                    out_ = []
+                    for _ in range(t10.H):
+                        p_, v_ = tracker.model(p_, v_, tracker.pillars)[:2]
+                        out_.append(p_[0])
+                    pred = np.stack(out_)
+                else:
+                    pred = np.zeros((t10.H, 0, 2))
+            elif gp:
+                pred = pred[:, [k for k, _ in mt_]]
+        key = (len(used_map), tuple(round(v, 1) for m in used_map for v in m[:2]))
+        if key != field_key:
+            field, field_key = t10.distance_field(goal, pillars), key
+        if np.linalg.norm(a_est - goal) < 1.5:
+            rec["pose_cal"].append((float(np.linalg.norm(a_est - goal)), float(np.linalg.norm(a_est - a_true)), float(math.sqrt(P))))
+            rec["pose_blk"].append((float(np.linalg.norm(a_est - a_true)), t - blk_t if blk_t >= 0 else -1))
+        if at_k is not None:
+            tol_ = min(REACH_HI, max(REACH_LO, REACH_HI - at_k * math.sqrt(P)))
+            if pstar is not None:                         # 修复 R6
+                h, s = plan_risk(a_est, goal, field, pillars, member_pred(tracker, t10.H), tol_, pstar)
+            else:
+                h, s = plan_tol(a_est, goal, field, pillars, pred, tol_)
+        elif r40t:
+            tol_ = REACH_HI
+            h, s = plan_tol(a_est, goal, field, pillars, pred, REACH_HI)
+        else:
+            tol_ = t10.REACH if pl else REACH_LO
+            h, s = (t10.plan if pl else t11a.plan)(a_est, goal, field, pillars, pred)
+        if TRACE:                                         # 修复 R5：只记录
+            rec.setdefault("trace", []).append(trace_row(t, a_true, a_est, P, h, s, goal, tol_,
+                                                         plan_diag(a_est, goal, field, pillars, pred), int(pred.shape[1]), len(used_map)))
+            rec["trace"][-1] += [0, -1.0 if p0_t is None else round(float(p0_t), 4)]
+        if lk is not None:                                # 修复 R7：下一帧看哪（只用自己的跟踪、地图、估计位姿）
+            fwd = h if s > 0 else heading
+            a_next = a_est + np.array([math.cos(h), math.sin(h)]) * s
+            pref = plan_tol(a_est, goal, field, pillars, np.zeros((t10.H, 0, 2)), tol_)
+            gaze, tgt = choose_gaze(tracker, a_est, a_next, fwd, pref, (h, s), pred, lk)
+            rec["n_look"] += tgt is not None
+        ego_disp = np.zeros(2)
+        last_cmd, last_blk = None, False
+        if s > 0:
+            heading = h
+            body = h                                      # 修复 R7-b
+            cmd = np.array([math.cos(h), math.sin(h)]) * s
+            ego_disp = cmd
+            rec["n_move"] += 1
+            last_cmd = cmd
+            a_est = a_est + cmd
+            if kf:
+                KX[:2] += cmd
+                KS[:2, :2] += t11a.MOTION_SIGMA ** 2 * np.eye(2)
+            P += t11a.MOTION_SIGMA ** 2
+            if bc:                                       # 修复 R4-b：只用自己的地图、估计位姿和 P
+                last_pi = clear_prior(a_est, P, est_map)
+            new_true = a_true + cmd if nn else a_true + cmd + (rng if rng_m is None else rng_m).normal(0, t11a.MOTION_SIGMA, 2)
+            if t10.free_point(new_true, true_pil):
+                a_true = new_true
+            else:
+                rec["blocked"] += 1                          # 被真柱子挡住，真实位置没动，估计位置照走
+                last_blk = True                              # 修复 R4：只作记录，检验不用它
+                if TRACE:
+                    rec["trace"][-1][17] = 1
+                blk_run = blk_run + 1 if blk_t == t - 1 else 1
+                blk_max, blk_t = max(blk_max, blk_run), t
+                if rec["first_blk"] < 0:
+                    rec["first_blk"] = t
+                if bk:                                       # 修复 R3 诊断：知道自己没动，估计位姿与方差都退回
+                    a_est = a_est - cmd
+                    ego_disp = np.zeros(2)
+                    if kf:
+                        KX[:2] -= cmd
+                        KS[:2, :2] -= t11a.MOTION_SIGMA ** 2 * np.eye(2)
+                    P = max(P - t11a.MOTION_SIGMA ** 2, 0.0)
+        if lk is not None:                                # 修复 R7：相机朝向与走的方向分开
+            if wl is None:
+                heading = gaze
+            else:                                         # 修复 R7-b：脖子每步最多转 wl
+                neck, heading = neck_step(neck, body, gaze, wl)
+                rec["n_lag"] += abs(E.wrap(heading - gaze)) > 1e-6
+        rec["pose_err"].append(float(np.linalg.norm(a_est - a_true)))
+
+===== struct dispatch =====
+        for arm in arms:
+            ta = time.time()
+            t10.SAFE = SAFE_MAIN
+            TRACE = arm in trace_arms
+            mrs = re.search(r"_rs(\d+)", arm)               # 修复 R5：零扰动对照，换一条随机数流
+            try:
+                if arm == "oracle":                        # 完美假臂：真值未来位置、真位姿、已知地图（T10 的 oracle）
+                    res = [(o["outcome"], {"near": 0, "trk": [], "cf": []}, None)
+                           for o in (t10.run_episode("oracle", ep, s, g, m_self, np.random.default_rng([seed, i, 14]))
+                                     for i, (ep, s, g) in sel)]
+                elif arm == "struct90m" or re.fullmatch(r"struct90m_lk\d+(_w\d+)?", arm):   # 修复 R7：struct90m_lk{L} 只作参照；R7-b：_w{w}
+                    cfm = {"learned": m_sim, "prior": Mo.bounce}
+                    mm = re.fullmatch(r"struct90m(?:_lk(\d+))?(?:_w(\d+))?", arm)
+                    lk_s = math.radians(int(mm.group(1))) if mm.group(1) else None
+                    w_s = math.radians(int(mm.group(2))) if mm.group(2) else None
+                    if lk_s is not None and lk_s > math.pi + 1e-9:
+                        raise ValueError("_lk 的 L 要在 [0, 180] 内")
+                    if w_s is not None and not (1 <= int(mm.group(2)) <= 180):
+                        raise ValueError("_w 的 w 要在 [1, 180] 内")
+                    res = [run_struct(ep, s, g, m_sim, np.random.default_rng([seed, i, 12]), cfm, lk_s, w_s)
+                           for i, (ep, s, g) in sel]
+                else:
+                    model = Mo.bounce if arm.endswith("_prior") else (m_sim if "_ms" in arm else m_self)   # _ms：修复 R1
+                    cfm = {"learned": m_self, "prior": Mo.bounce} if arm in CF_ARMS else None
+                    eqa = "_eq" in arm                       # 修复 R1-c：主随机数流同 struct90m，执行噪声另用一条
+                    if mrs and eqa:
+                        raise ValueError("_rs 不与 _eq 同用")
+                    res = [run_full(arm, ep, s, g, model, pnet, vnet,
+                                    np.random.default_rng([seed, i, 13, int(mrs.group(1))] if mrs else [seed, i, 12 if eqa else 13]), calib,
+                                    (sc, ss), sv_table, cfm, v4, gpack,
+                                    np.random.default_rng([seed, i, 15]) if eqa else None) for i, (ep, s, g) in sel]
+            finally:
+
+===== freeze tracker.pillars and plan =====
+        for k in (() if vp else t11a.visible_pillars(a_true, heading, true_pil)):
+            if s90:
+                d_ = np.array(true_pil[k][:2]) - a_true
+                if abs(E.wrap(math.atan2(d_[1], d_[0]) - heading)) > math.pi / 4 or np.hypot(*d_) > POSE_RANGE:
+                    continue
+            if rng.random() < W.P_MISS:
+                continue
+            cx, cy, r = true_pil[k]
+            rel = np.array([cx, cy]) - a_true + rng.normal(0, t11a.OBS_SIGMA, 2)
+            guess = a_est + rel
+            j = min(range(len(est_map)), key=lambda i: np.hypot(*(np.array(est_map[i][:2]) - guess)), default=None)
+            if j is not None and np.hypot(*(np.array(est_map[j][:2]) - guess)) < t11a.ASSOC:
+                rec["n_pose_fix"] += 1
+                a_obs = np.array(est_map[j][:2]) - rel
+                Rv = t11a.OBS_SIGMA ** 2 + est_map[j][3]
+                a_est = (a_est * Rv + a_obs * P) / (P + Rv) if P + Rv > 0 else a_est
+                P = P * Rv / (P + Rv)
+            else:
+                est_map.append([guess[0], guess[1], r, P + t11a.OBS_SIGMA ** 2])
+        if kf:
+            used_map = [[KX[2 + 2 * q], KX[3 + 2 * q], k_rad[q][0]] for q in range(len(k_rad))]
+            if kfp:
+                used_map = used_map + [[m[0], m[1], m[2]] for m in k_tent]
+        else:
+            used_map = [m for m in est_map if m[5]] if vpm and "_vpnp" not in arm else est_map   # _vpnp：待定的也进规划
+        pillars = tuple((m[0], m[1], m[2]) for m in used_map)
+        tracker.pillars = t11a.pad_pillars(pillars)
+        pose_var[0] = P
+        if vel:
+            z, zv, rr = det(a_true, a_est, heading, truth, true_pil, ego_disp)
+            src = det.src if use4 else [None if v is None else "v2" for v in zv]
+            sv = [sigv4_fn(r) if sr == "v4" else sigv_fn(r) for r, sr in zip(rr, src)]
+            rec["n_det"] += len(z); rec["n_vel"] += sum(v is not None for v in zv)
+            rec["n_vel4"] += sum(sr == "v4" for sr in src)
+            tm = truth - a_true + a_est
+            for q, v, sr in zip(z, zv, src):
+                if v is None:
+                    continue
+                d = np.linalg.norm(tm - q, axis=-1); j = int(np.argmin(d))
+                if d[j] <= t11c2.COVER_D and np.linalg.norm(truth[j] - a_true) <= t11c2.COVER_R:
+                    e_ = float(np.linalg.norm(v - ep.steps[t].velocities[j]))
+                    rec["vel_read_err"].append(e_)
+                    if sr == "v4":
+                        rec["vel_read_err4"].append(e_)
+            tracker.step(z, a_est, heading, zv, sv)
+        else:
+            if gmode:
+                z = det.to_map(discs_cam, a_est, heading) if vp else det(a_true, a_est, heading, truth, true_pil)
+            elif pmode == "detstruct":
+                z = t11c2.detect90(a_true, heading, truth, true_pil, rng) - a_true + a_est
+            else:
+                z = t11d.vis_detect(det, a_true, a_est, heading, truth, true_pil)
+                if pmode:
+                    z = sharpen(z, truth - a_true + a_est, pmode, rng)
+            log_det_err(rec, z, truth, a_true, a_est, 0.0 if last_h is None else abs(E.wrap(heading - last_h)), t)
+            last_h = heading
+            tracker.step(z, a_est, heading)
+        prev_near = record(tracker, rec, t, ep, a_true, a_est, cf_models)
+        pred = tracker.predict(t10.H)
+        key = (len(used_map), tuple(round(v, 1) for m in used_map for v in m[:2]))
+        if key != field_key:
+            field, field_key = t10.distance_field(goal, pillars), key
+        h, s = t11a.plan(a_est, goal, field, pillars, pred)
+        ego_disp = np.zeros(2)
+        if s > 0:
+            heading = h
+            cmd = np.array([math.cos(h), math.sin(h)]) * s
+            ego_disp = cmd
+            a_est = a_est + cmd
+            if kf:
+                KX[:2] += cmd
+                KS[:2, :2] += t11a.MOTION_SIGMA ** 2 * np.eye(2)
+            P += t11a.MOTION_SIGMA ** 2
+            new_true = a_true + cmd + rng.normal(0, t11a.MOTION_SIGMA, 2)
+
+===== logs 逐回合 =====
+reports/V9-DIRECTION-CHECK/T10/r4-smoke-bc/log.txt:3:[s0 复现] 抄写的 full 循环在 T11d-2 前 20 回合上 逐回合相同
+reports/V9-DIRECTION-CHECK/T10/r7-smoke/log.txt:3:[s0 复现] 抄写的 full 循环在 T11d-2 前 20 回合上 逐回合相同
+reports/V9-DIRECTION-CHECK/T10/r7-smoke/log.txt:9:[s0 struct90m] 与 T11d-2 逐回合相同
+reports/V9-DIRECTION-CHECK/T10/r7-smoke/log.txt:20:[s1 struct90m] 与 T11d-2 逐回合相同
+reports/V9-DIRECTION-CHECK/T10/r7-smoke/log.txt:31:[s2 struct90m] 与 T11d-2 逐回合相同
+reports/V9-DIRECTION-CHECK/T10/r7-check/log.txt:3:[s0 复现] 抄写的 full 循环在 T11d-2 前 20 回合上 逐回合相同
+reports/V9-DIRECTION-CHECK/T10/r7-check/log.txt:7:[s0 struct90m] 与 T11d-2 逐回合不同
+reports/V9-DIRECTION-CHECK/T10/r7b-check/log.txt:3:[s0 复现] 抄写的 full 循环在 T11d-2 前 20 回合上 逐回合相同
+reports/V9-DIRECTION-CHECK/T10/r4-confirm/log.txt:3:[s0 复现] 抄写的 full 循环在 T11d-2 前 20 回合上 逐回合相同
+reports/V9-DIRECTION-CHECK/T10/r7-confirm/log.txt:3:[s0 复现] 抄写的 full 循环在 T11d-2 前 20 回合上 逐回合相同
+
+===== r4_read thresholds =====
+N_BOOT, BOOT_SEED = 4000, 0
+BASE, AT, BK, REF = "full_gc", "full_gc_at30", "full_gc_bk_at30", "struct90m"
+    def diff(a, b):
+        w = int(((m[a] == 1) & (m[b] == 0)).sum()); l_ = int(((m[a] == 0) & (m[b] == 1)).sum())
+        return {"a": a, "b": b, "value": s[a] - s[b], "ci": boot(lambda q: q[a].mean() - q[b].mean(), m, n), "paired": [w, l_],
+                "timeout_delta": fail[a]["timeout"] - fail[b]["timeout"]}
+
+    chk = {}                                                  # 核对：_bk 只在被挡那一步起作用
+    for r in runs:
+        u = [i for i, e in enumerate(r[BK]["ep_end"]) if e[3] == 0]
+        chk[r["seed"]] = {"n_unblocked": len(u), "mismatch": [i for i in u if r[BK]["outcomes"][i] != r[AT]["outcomes"][i]]}
+    ok_chk = not any(x["mismatch"] for x in chk.values())
+    main_ = diff(BD, BASE)
+    ok = bool(main_["ci"][0] > 0 and main_["timeout_delta"] <= 0.01)
+    out = {"n_seeds": len(runs), "n_episodes": n, "success": s, "fail": fail, "check_bk_unblocked": chk, "main": main_,
+
+===== r7_read thresholds and choice =====
+N_BOOT, BOOT_SEED = 4000, 0
+BC, GP, ST = "full_gc_bc_at30", "full_gc_bc_at30_gp", "struct90m"
+LK_ARMS = ("full_gc_bc_at30_lk45", "full_gc_bc_at30_lk90", "full_gc_bc_at30_lk180")
+
+
+def st_lk(X):
+    return ST + X[len(BC):]
+SMOKE_COLL, SMOKE_SUCC, CONF_TO, CONF_COLL = 0.02, 0.01, 0.01, 0.01
+        use = (BC, X, GP, ST)
+        st = {a: [] for a in use}
+        for r in runs:                                       # bc、这一档、_gp、struct90m 都成功的回合
+            for k in range(len(r[BC]["outcomes"])):
+                if all(r[a]["outcomes"][k] == "success" for a in use):
+                    for a in use:
+                        st[a].append(r[a]["steps"][k])
+        st = {a: np.array(x, float) for a, x in st.items()}
+        gain, ideal = st[BC] - st[X], st[BC] - st[GP]
+        sv = sdiff(X, BC)
+        v = {"n_common": int(len(gain)), "mean_steps": {a: float(x.mean()) for a, x in st.items()},
+             "steps_gain": {"value": float(gain.mean()), "ci": boot_units(gain)},
+             "steps_ideal": {"value": float(ideal.mean()), "ci": boot_units(ideal)},
+             "steps_share": float(gain.mean() / ideal.mean()) if ideal.mean() > 0 else None,
+             "success_vs_bc": sv, "gp_vs_bc": sdiff(GP, BC), "struct_vs_arm": sdiff(ST, X),
+             "struct_lk_vs_struct": sdiff(st_lk(X), ST)}
+        if args.mode == "smoke":
+            v["pass"] = bool(v["steps_gain"]["ci"][0] > 0 and sv["collision_delta"] <= SMOKE_COLL and sv["value"] >= -SMOKE_SUCC)
+        else:
+            v["pass"] = bool(sv["ci"][0] > 0 and sv["timeout_delta"] <= CONF_TO and sv["collision_delta"] <= CONF_COLL)
+        v["gp_share_success"] = (sv["value"] / v["gp_vs_bc"]["value"]) if v["gp_vs_bc"]["value"] > 0 else None
+        per[X] = v
+    out["arms"] = per
+    passed = [X for X in cand if per[X]["pass"]]
+    if args.mode == "smoke":
+        chosen = max(passed, key=lambda X: (per[X]["success_vs_bc"]["value"], per[X]["steps_gain"]["value"], -LK_ARMS.index(X)),
+                     default=None)
+        out["chosen"] = chosen
+
+===== r7b_read thresholds and choice =====
+N_BOOT, BOOT_SEED = 4000, 0
+BC, LK, GP, ST = "full_gc_bc_at30", "full_gc_bc_at30_lk180", "full_gc_bc_at30_gp", "struct90m"
+W_ARMS = ("full_gc_bc_at30_lk180_w15", "full_gc_bc_at30_lk180_w30", "full_gc_bc_at30_lk180_w45", "full_gc_bc_at30_lk180_w90")
+SMOKE_COLL, SMOKE_SUCC, CONF_TO, CONF_COLL = 0.02, 0.01, 0.01, 0.01
+    for X in cand:
+        use = (BC, X, GP, ST) if args.mode == "smoke" else (BC, X, LK, ST)
+        st = {a: [] for a in use}
+        for r in runs:                                       # 这几个臂都成功的回合
+            for k in range(len(r[BC]["outcomes"])):
+                if all(r[a]["outcomes"][k] == "success" for a in use):
+                    for a in use:
+                        st[a].append(r[a]["steps"][k])
+        st = {a: np.array(x, float) for a, x in st.items()}
+        gain = st[BC] - st[X]
+        sv = sdiff(X, BC)
+        v = {"n_common": int(len(gain)), "common_arms": list(use), "mean_steps": {a: float(x.mean()) for a, x in st.items()},
+             "steps_gain": {"value": float(gain.mean()), "ci": boot_units(gain)},
+             "success_vs_bc": sv, "vs_lk": sdiff(X, LK), "struct_vs_arm": sdiff(ST, X),
+             "kept_share": (sv["value"] / lk_bc["value"]) if lk_bc["value"] > 0 else None}
+        if args.mode == "smoke":
+            ideal = st[BC] - st[GP]
+            v["steps_ideal"] = {"value": float(ideal.mean()), "ci": boot_units(ideal)}
+            v["pass"] = bool(v["steps_gain"]["ci"][0] > 0 and sv["collision_delta"] <= SMOKE_COLL and sv["value"] >= -SMOKE_SUCC)
+        else:
+            v["struct_w_vs_struct"] = sdiff(st_w(X), ST)
+            v["struct_w_vs_arm"] = sdiff(st_w(X), X)
+            v["pass"] = bool(sv["ci"][0] > 0 and sv["timeout_delta"] <= CONF_TO and sv["collision_delta"] <= CONF_COLL)
+        per[X] = v
+    out["arms"] = per
+    passed = [X for X in cand if per[X]["pass"]]
+    if args.mode == "smoke":
+        chosen = passed[0] if passed else None               # W_ARMS 按 w 从小到大排
+        out["chosen"] = chosen
+
+===== BOARD R7 confirm wording =====
+- **判据（`T10/r7-confirm/reading.json`）：**
+  - 成功率 _lk180 − bc = +0.088 [+0.069, +0.108]（回合整簇），下界 > 0；配对 202 比 44；
+  - 超时 −0.011、撞上 −0.077，都不比 bc 多；
+  - **判为成立。**
+- **只报告：**
+  - 理想取舍 _gp − bc = +0.030 [+0.018, +0.043]；_lk180 是它的 2.9 倍；
+  - 四个臂都成功的 1372 个回合上：bc 54.4 步、_lk180 50.9、_gp 50.0、struct90m 47.5；少走 +3.55 [+2.85, +4.29]，是理想取舍 +4.43 的 0.80；
+  - struct90m − _lk180 = −0.047 [−0.066, −0.028]：视觉臂加去看已超过原样的结构化参照；
+  - struct90m 加同一规则 +0.059 [+0.044, +0.076]；
+  - 事后另算（不在事先的脚本里）：struct90m_lk180 − _lk180 = +0.013 [−0.002, +0.027]，配对 72 比 49，分不出。
+- **怎么读：**
+  - R4 后离 struct90m 还差的 0.030，在新回合上被主动去看拿回，而且反超 0.047；与结构化参照加同一规则比，差距 0.013 分不出；
+  - 收益主要在撞上（0.140 → 0.063）：90° 视野看不到侧后来的盘，转头去看把它们提前看到；结构化参照也涨，所以这是补视野盲区，不只是修视觉管线；
+  - 视觉臂从去看里得到的比结构化参照多（+0.088 对 +0.059）：它还顺带修准、删掉了过时的跟踪；
+  - **前提与局限：**
+    - 相机每步可任意转，转得慢些是否还成立没测；
+    - R4 以来的 t11e2 新代码（_bc、_lk 等）未经非作者复核，这批只作诊断与探索，不作登记用途；
+    - G3 本身没有重测。
+- **读法：** 成立。修复链（R1–R7）到这里把 R4 后剩下的差距拿回了。下一步待用户定，候选：
+  - 先做两项小检查再放大：t11e2 新代码的非作者复核（登记用途前本来就要）；相机转速上限（每步最多转 45° 或 90°）下是否仍成立；
+  - 直接并入：把 _bc 与 _lk180 并进主线，新登记后重做阶段 B（G3 是否改定义由用户定）；
+  - 修复链收口：记下结论，不再修。
+
+===== BOARD R7-b realism wording =====
+### 修复 R7-b 细化（11-25，用户选「先复核和测转速」，开跑前定做法与判据）　转速上限下主动去看还成立吗
+- **为什么：** R7 的相机每步可任意转。DT = 0.1 秒，转 180° 一步就是 1800°/s，不现实。
+- **做法（`_lk180_w{w}`，只接在 _lk 臂上）：**
+  - **身体与脖子分开：** 身体朝向 = 走的方向，照旧每步可任意转（这是世界原有的设定，主臂一样）；相机 = 身体 + 脖子角；
+  - **想看哪：** 照 R7 的 choose_gaze 定 gaze（规则不变，L = 180°）；
+  - **脖子每步最多转 w：** 脖子角朝 wrap(gaze − 身体) 转，一步最多 w 度；往前看时朝 0 转回；不走时身体不动，gaze 即原相机朝向，脖子保持；
+  - **想看但没转到：** 不重新挑目标，相机停在转得到的地方（跟踪器的漏看区域也按实际朝向算）；记「没转到的步」只作报告；
+  - **w 取 15、30、45、90 度/步：** 即 150、300、450、900 °/s；
+
+===== BOARD R4 cannot-say =====
+- **怎么读：**
+  - **能说的：** 只用已有的柱子观测，容差随 P 调整，再加按余隙先验的被挡检验，在新回合上把 full_gc 提高 0.022，超时没多；
+  - **不能说的：**
+    - 检测单独有效，因为对 at30 的区间含 0；
+    - 阶段 B 的 G3 过了：G3 是 full_gc − full，比的是投票聚类解码的增益，这条修复对两边都适用；
+  - **剩下的：** 离 struct90m 还差 0.030，大部分在没被挡的回合上（0.831 对 0.861）。R1 里单项、两两组合都找不到瓶颈。
+- **代码：** `_bd`/`_bc` 和观测先生成后修正的改写（t11e2.py，91b6a5da、6610e913）还没有非作者复核。登记使用前要过复核卡。
+
+===== COORDINATION R7 sentence =====
+用户选主动去看（修复 R7）：相机朝向与走的方向分开，转头去看最先挡路、又出了视野的跟踪（L 45/90/180 在冒烟里选）；_lk0 与主臂逐回合相同。冒烟（T11d-2）L 90、180 过，选 _lk180：成功率 +0.080 [+0.037, +0.123]，撞上 −0.083，少走步数是理想取舍的 0.91；结构化参照加同一规则也涨 +0.083，收益主要是补上 90° 视野的盲区。新回合 `dirchk-r4-eval`（600 个 × 3 个种子）上确认成立：_lk180 − bc 成功率 +0.088 [+0.069, +0.108]，撞上 0.140 → 0.063；_lk180 0.931 超过原样的 struct90m 0.884，与 struct90m 加同一规则（0.944）差 0.013 分不出。相机每步可任意转；t11e2 新代码未经非作者复核。用户选先复核和测转速（修复 R7-b）：相机相对身体每步最多转 w 度（15/30/45/90）。冒烟（T11d-2）四档都过，成功率比 bc +0.047/+0.067/+0.067/+0.107，对不限的保留 0.58/0.83/0.83/1.33；按规则选最慢的 _w15，确认在新回合 `dirchk-r5-eval` 上跑（_w15 冒烟超时 +0.013 已越过确认的 0.01 门）。t11e2 从阶段 B 冻结以来的改动送非作者复核卡 ainerzero.V9.A42，grok-q4n8 11-25 已领。
+
+===== BOARD R7-b smoke result (added during this review) =====
+### 修复 R7-b 冒烟结果（11-25，`T10/r7b-smoke/`，T11d-2 的 100 个回合 × 3 个种子，4552 秒）：四档都过，选 _w15 去确认
+- **核对：** 三个种子的 bc 与 _lk180 都与 R7 冒烟 `T10/r7-smoke/` 结局与步数逐回合相同（6 组都是 0 个不同），过了；struct90m 三个种子都与 T11d-2 逐回合相同。
+- **结局（三个种子平均）：**
+
+  | 臂 | 成功 | 撞上 | 超时 | 转头的步 | 没转到的步 |
+  |---|---|---|---|---|---|
+  | full_gc_bc_at30 | 0.840 | 0.157 | 0.003 | 0 | 0 |
+  | _lk180（不限） | 0.920 | 0.073 | 0.007 | 0.185 | 0 |
+  | _lk180_w15 | 0.887 | 0.097 | 0.017 | 0.208 | 0.257 |
+  | _lk180_w30 | 0.907 | 0.093 | 0.000 | 0.199 | 0.178 |
+  | _lk180_w45 | 0.907 | 0.090 | 0.003 | 0.199 | 0.132 |
+  | _lk180_w90 | 0.947 | 0.043 | 0.010 | 0.193 | 0.047 |
+  | _gp（理想取舍） | 0.867 | 0.127 | 0.007 | 0 | 0 |
+  | struct90m | 0.843 | 0.150 | 0.007 | 0 | 0 |
+
+- **每档（`T10/r7b-smoke/reading.json`）：**
+  - _w15：共同成功 215 个，少走 +2.11 [+0.56, +3.67]（理想 +4.16），成功率 +0.047 [+0.003, +0.090]，配对 29 比 15，撞上 −0.060，超时 +0.013 → 过；
+  - _w30：共同成功 217 个，少走 +2.66 [+1.21, +4.18]（理想 +4.45），成功率 +0.067 [+0.027, +0.110]，配对 30 比 10，撞上 −0.063，超时 −0.003 → 过；
+  - _w45：共同成功 215 个，少走 +2.52 [+1.18, +4.02]（理想 +4.57），成功率 +0.067 [+0.027, +0.107]，配对 29 比 9，撞上 −0.067，超时 0.000 → 过；
+  - _w90：共同成功 220 个，少走 +2.96 [+1.51, +4.52]（理想 +4.43），成功率 +0.107 [+0.067, +0.147]，配对 37 比 5，撞上 −0.113，超时 +0.007 → 过；
+  - **选法：** 四档都过，取 w 最小的 _w15（每步 15°，即 150°/s）。
+- **只报告：**
+  - 各档 − _lk180：_w15 −0.033 [−0.070, +0.003]（保留 0.58），_w30 −0.013 [−0.047, +0.020]（0.83），_w45 −0.013 [−0.043, +0.017]（0.83），_w90 +0.027 [0.000, +0.053]（1.33）；
+  - _lk180 − bc 在这次冒烟里是 +0.080 [+0.037, +0.123]，与 R7 冒烟相同（核对过了，同一批回合）。
+- **怎么读（冒烟，只作诊断）：**
+  - 限了转速，去看的收益仍在，但转得越慢留下的越少：_w15 只保留约六成，没转到的步占四分之一；
+  - _w90 比不限还高 0.027，区间下界正好是 0，只能说不比不限差，不能说限速更好；
+  - **确认前写明的风险：** _w15 的超时比 bc 多 0.013，已经越过确认的超时门（多不超过 0.01）。冒烟只有 300 个回合，超时只差 4 个，但确认可能因此不过。规则是开跑前定的，照规则用 _w15 去确认，不换档。
+- **读法：** 冒烟选出 _w15，到新回合 `dirchk-r5-eval` 确认（臂 full_gc_bc_at30、_lk180、_lk180_w15、struct90m、struct90m_lk180_w15）。
+
+===== COORDINATION R7 sentence at report time =====
+用户选主动去看（修复 R7）：相机朝向与走的方向分开，转头去看最先挡路、又出了视野的跟踪（L 45/90/180 在冒烟里选）；_lk0 与主臂逐回合相同。冒烟（T11d-2）L 90、180 过，选 _lk180：成功率 +0.080 [+0.037, +0.123]，撞上 −0.083，少走步数是理想取舍的 0.91；结构化参照加同一规则也涨 +0.083，收益主要是补上 90° 视野的盲区。新回合 `dirchk-r4-eval`（600 个 × 3 个种子）上确认成立：_lk180 − bc 成功率 +0.088 [+0.069, +0.108]，撞上 0.140 → 0.063；_lk180 0.931 超过原样的 struct90m 0.884，与 struct90m 加同一规则（0.944）差 0.013 分不出。相机每步可任意转；t11e2 新代码未经非作者复核。用户选先复核和测转速（修复 R7-b）：相机相对身体每步最多转 w 度（15/30/45/90）。冒烟（T11d-2）四档都过，成功率比 bc +0.047/+0.067/+0.067/+0.107，对不限的保留 0.58/0.83/0.83/1.33；按规则选最慢的 _w15，确认在新回合 `dirchk-r5-eval` 上跑（_w15 冒烟超时 +0.013 已越过确认的 0.01 门）。t11e2 从阶段 B 冻结以来的改动送非作者复核卡 ainerzero.V9.A42，grok-q4n8 11-25 已领。
