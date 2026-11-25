@@ -1,0 +1,31 @@
+== tokens ==
+oracle {"diag_base": "oracle", "gmode": false, "gcl": false, "bc": false, "at": false, "lk": false, "w": false, "shift": false, "prior": false, "vel": false, "priv": []}
+struct90m {"diag_base": "struct90m", "gmode": false, "gcl": false, "bc": false, "at": false, "lk": false, "w": false, "shift": false, "prior": false, "vel": false, "priv": []}
+struct90m_lk180_w15 {"diag_base": "struct90m", "gmode": false, "gcl": false, "bc": false, "at": false, "lk": true, "w": true, "shift": false, "prior": false, "vel": false, "priv": []}
+full {"diag_base": "full", "gmode": false, "gcl": false, "bc": false, "at": false, "lk": false, "w": false, "shift": false, "prior": false, "vel": false, "priv": []}
+full_gc {"diag_base": "full_gc", "gmode": true, "gcl": true, "bc": false, "at": false, "lk": false, "w": false, "shift": false, "prior": false, "vel": false, "priv": []}
+full_bc_at30_lk180_w15 {"diag_base": "full", "gmode": false, "gcl": false, "bc": true, "at": true, "lk": true, "w": true, "shift": false, "prior": false, "vel": false, "priv": []}
+full_gc_bc_at30_lk180_w15 {"diag_base": "full_gc", "gmode": true, "gcl": true, "bc": true, "at": true, "lk": true, "w": true, "shift": false, "prior": false, "vel": false, "priv": []}
+full_gc_bc_at30_lk180_w15_shift {"diag_base": "full_gc_shift", "gmode": true, "gcl": true, "bc": true, "at": true, "lk": true, "w": true, "shift": true, "prior": false, "vel": false, "priv": []}
+full_gc_bc_at30_lk180_w15_prior {"diag_base": "full_gc_prior", "gmode": true, "gcl": true, "bc": true, "at": true, "lk": true, "w": true, "shift": false, "prior": true, "vel": false, "priv": []}
+== repro index ==
+{'n20': True, 'n20-mismatch': False, 'n100': True, 'n101-skip': None, 'subset': True, 'subset-past-skip': None}
+== smoke look/bd ==
+oracle ABSENT
+struct90m ABSENT
+struct90m_lk180_w15 look=0.13286713286713286 lag=0.17482517482517482 bd_n=None
+full look=0.0 lag=0.0 bd_n=None
+full_gc ABSENT
+full_bc_at30_lk180_w15 look=0.1 lag=0.14 bd_n=120
+full_gc_bc_at30_lk180_w15 look=0.041666666666666664 lag=0.04861111111111111 bd_n=119
+full_gc_bc_at30_lk180_w15_shift look=0.1787709497206704 lag=0.26256983240223464 bd_n=153
+full_gc_bc_at30_lk180_w15_prior look=0.0979020979020979 lag=0.1048951048951049 bd_n=120
+== manifest twice ==
+manifest1 c317622f41129d5f3865faca1140de7d35b8be1f538f26d008aec23d50b6edbc 55 rc 0
+manifest2 c317622f41129d5f3865faca1140de7d35b8be1f538f26d008aec23d50b6edbc 55 rc 0
+== file set with mlx (import b2_freeze, same as write/check) ==
+freeze c317622f41129d5f3865faca1140de7d35b8be1f538f26d008aec23d50b6edbc 55 judge True run True
+t11e2 c317622f41129d5f3865faca1140de7d35b8be1f538f26d008aec23d50b6edbc 55 judge True run True
+file set equal True only_freeze [] only_t11e2 []
+manifest sha vs mlx sha True
+STATIC_OK []

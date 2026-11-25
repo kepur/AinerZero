@@ -1,0 +1,250 @@
+===== git diff --stat 9663544d a1651ebd t11e2 =====
+ reports/V9-DIRECTION-CHECK/T10/t11e2.py | 46 ++++++++++++++++++++++++++-------
+ 1 file changed, 37 insertions(+), 9 deletions(-)
+===== PREREG r0..r1 stat =====
+ reports/V9-DIRECTION-CHECK/B-I2R2/PREREG.md | 38 ++++++++++++++++++++++++-----
+ 1 file changed, 32 insertions(+), 6 deletions(-)
+===== sha =====
+39e09dd7cd4e44a8c469131629637029e49648b51a0131bd3178caef8acbea5f  reports/V9-DIRECTION-CHECK/B-I2R2/dev/results.json
+65d0dc5a6cedacce3eeaa032d2d9420acf8e4a0a6c664afcacbbb9024dd24b31  reports/V9-DIRECTION-CHECK/B-I2R2/dev/verdict.json
+===== guards =====
+B2_DEV_NS, B2_FINAL_NS = "dirchk-b2-dev", "dirchk-b2-final"
+B2_MAIN = "full_gc_bc_at30_lk180_w15"
+B2_ARMS = ("oracle", "struct90m", "struct90m_lk180_w15", "full", "full_gc", "full_bc_at30_lk180_w15",
+           B2_MAIN, B2_MAIN + "_shift", B2_MAIN + "_prior")
+STAGE_B = ("b-dev", "b-final", "b2-dev", "b2-final")
+    if args.episodes_from in STAGE_B and args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError("阶段 B 不允许诊断开关")
+    if args.episodes_from in ("b2-dev", "b2-final"):         # 阶段 B 重做：守卫都在生成回合之前
+        if len(set(arms)) != len(arms) or set(arms) - set(B2_ARMS):
+            raise RuntimeError("阶段 B 重做只跑登记的臂：" + ",".join(B2_ARMS))
+        if args.subset or args.feat or args.audit or args.trace_arms or args.skip_repro:
+            raise RuntimeError("阶段 B 重做不允许 --subset、--feat、--audit、--trace-arms、--skip-repro")
+        if args.episodes_from == "b2-final":
+            if set(arms) != set(B2_ARMS) or args.episodes != 300 or args.seeds != "0,1,2":
+                raise RuntimeError("b2-final 要齐九个登记的臂、300 个回合、种子 0,1,2")
+            if args.freeze is None:
+                raise RuntimeError("b2-final 只能带 --freeze 跑")
+            sys.path.insert(0, str(HERE.parent / "B-I2R2"))
+            import b2_freeze
+            bad = b2_freeze.check(args.freeze if args.freeze.is_absolute() else t10.ROOT / args.freeze)
+            if bad:
+                raise RuntimeError("冻结不一致：" + "；".join(bad))
+            log("[冻结] 一致")
+    episodes = [setup(i) for i in range(args.episodes)]
+            if args.episodes_from == "t11d2" and arm in t11d2_ref.get(seed, {}):
+                refo = t11d2_ref[seed][arm]["outcomes"]
+                if max(idx, default=-1) < len(refo):        # 复核 A42：回合不到 100 个或用了 --subset 时按回合号比，不再整表比
+                    v["repro_t11d2"] = v["outcomes"] == [refo[i] for i in idx]
+                    log(f"[s{seed} {arm}] 与 T11d-2 逐回合{'相同' if v['repro_t11d2'] else '不同'}")
+===== gdir after setup =====
+    episodes = [setup(i) for i in range(args.episodes)]
+    train_eps = [W.generate_episode("dirchk-t10-train", i, 6) for i in range(max(40, args.n_train_self))]
+    fr, _, ag, ps, vs = t11c1b.build(t11c1c.CAL_NS, args.n_cal, t5.EVAL_STRIDE, 3, list(t11c1c.CAL_KINDS), 8)
+    cal_runs = json.loads((HERE.parent / "T5" / "t11c1c" / "results.json").read_text())["runs"]
+    v_runs = json.loads((HERE.parent / "T5" / args.vdir / "results.json").read_text())
+    has4 = any("_v4" in a for a in arms)
+    if has4 and not args.v4dir:
+        raise RuntimeError("带 _v4 的臂要给 --v4dir")
+    v4_runs = json.loads((HERE.parent / "T5" / args.v4dir / "results.json").read_text()) if args.v4dir else None
+    main_v = "full_v4" if has4 else "full_v"
+    gate_dir, gate_runs = (args.v4dir, v4_runs) if has4 else (args.vdir, v_runs)
+    needs_gate = any("_v" in a.replace("_vp", "") for a in arms)                 # T11f 的定位上限臂不用速度读出
+    if needs_gate and not gate_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError(f"{gate_dir} 没有判为成立，按细化不跑 T11e-2")
+    mode4 = (v4_runs.get("verdict", {}).get("adopted") or "v3") if v4_runs else None
+    has_g = any("_g" in a for a in arms)
+    if has_g and not args.gdir:
+        raise RuntimeError("带 _g 的臂要给 --gdir")
+    g_runs = json.loads((HERE.parent / "T5" / args.gdir / "results.json").read_text()) if has_g else None
+    if has_g and not g_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError(f"{args.gdir} 没有判为成立，按细化不跑 T11g-2")
+    has_gc = any("_gc" in a for a in arms)
+    gc_runs = json.loads((HERE.parent / "T5" / args.gcdir / "results.json").read_text()) if has_gc else None
+    if has_gc and not gc_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError(f"{args.gcdir} 没有判为成立，按细化不跑 T11g-3 回路")
+===== detector branch =====
+    vel = "_v" in arm.replace("_vp", "")                 # _vp（视觉柱子）不是速度读出
+    gmode = "_g" in arm
+    if gmode:
+        gcl = "_gc" in arm                                   # g = {"net", "cal", "sig": {"mean", "cluster"}}
+        sig_c, sig_s = g["sig"]["cluster" if gcl else "mean"]
+        if "_sig" in arm:                                    # T11g-3 诊断：σ(r) 整体放大，如 full_g_sig2
+            sig_s = np.asarray(sig_s) * float(arm.split("_sig")[1].split("_")[0])
+    pose_var = [0.0]
+    sigma_fn = lambda r: float(math.sqrt(np.interp(r, sig_c, sig_s) ** 2 + pose_var[0]))  # noqa: E731
+    shift = t5.SHIFT_ALL if arm.endswith("_shift") else None
+    if vel:
+        tracker = ManagedTrackerV(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["struct90m" if r7 else "vism"])
+        vc, vs = sigv_table
+        sigv_fn = lambda r: float(math.sqrt(np.interp(r, vc, vs) ** 2 + (t11a.MOTION_SIGMA / W.DT) ** 2))  # noqa: E731
+        if use4:
+            vnet4, mode4, (vc4, vs4) = v4
+            det = VelDetector4(pnet, vnet, vnet4, mode4, shift, calib)
+            k4 = 3 if mode4 == "v3" else 1                     # 3 步位移的里程计噪声：σ·√3 /(3·DT)
+            sigv4_fn = lambda r: float(math.sqrt(np.interp(r, vc4, vs4) ** 2  # noqa: E731
+                                                 + (t11a.MOTION_SIGMA * math.sqrt(k4) / (k4 * W.DT)) ** 2))
+        else:
+            det = VelDetector(pnet, vnet, shift, calib)
+    else:
+        tracker = t11c2b.ManagedTracker(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["struct90m" if r7 else "vism"])
+        det = (GDetector(pnet, g["net"], shift, g["cal"], TG3.raw_Gc if gcl else TG.raw_G, g.get("pilnet") if vp else None) if gmode
+               else t11c2.VisualDetector(pnet, shift, calib))
+===== judge gates =====
+N_BOOT, BOOT_SEED = 4000, 0
+MAIN = "full_gc_bc_at30_lk180_w15"
+DET = "full_bc_at30_lk180_w15"                           # T11d-2 的检测，规划与相机同主臂
+SH, PR = MAIN + "_shift", MAIN + "_prior"
+ST, STW = "struct90m", "struct90m_lk180_w15"
+ARMS = ("oracle", ST, STW, "full", "full_gc", DET, MAIN, SH, PR)
+EXPECT = {"b2-final": (300, 3), "b2-dev": (100, 3)}      # 回合数、种子数
+def boot(stat, mats, n_ep):
+    rng = np.random.default_rng(BOOT_SEED)
+    vals = []
+    for _ in range(N_BOOT):
+        idx = rng.integers(0, n_ep, n_ep)
+        vals.append(stat({k: m[:, idx] for k, m in mats.items()}))
+    lo, hi = np.percentile(vals, [2.5, 97.5])
+    return float(lo), float(hi)
+    g = v["gates"]
+    g["G1_ratio_struct"] = {"value": s[MAIN] / s[ST], "ci": boot(lambda m: m[MAIN].mean() / m[ST].mean(), mats, n_ep), "threshold": 0.85}
+    g["G1_ratio_struct"]["pass"] = bool(g["G1_ratio_struct"]["value"] >= 0.85)
+    g["G2_ratio_shift"] = {"value": s[SH] / s[MAIN], "ci": boot(lambda m: m[SH].mean() / m[MAIN].mean(), mats, n_ep), "threshold": 0.95}
+    g["G2_ratio_shift"]["pass"] = bool(g["G2_ratio_shift"]["value"] >= 0.95)
+    g["G3_detection_same_planner"] = diff(runs, mats, n_ep, MAIN, DET) | {"threshold": 0.05}
+    g["G4_vel_ratio_same_planner"] = {"value": ve[MAIN] / ve[DET], "threshold": 0.75}
+    g["G4_vel_ratio_same_planner"]["pass"] = bool(g["G4_vel_ratio_same_planner"]["value"] <= 0.75)
+    g["G5_repairs"] = diff(runs, mats, n_ep, MAIN, "full_gc") | {"threshold": 0.05}
+    for k in ("G3_detection_same_planner", "G5_repairs"):
+        g[k]["pass"] = bool(g[k]["value"] >= 0.05 and g[k]["ci"][0] > 0)
+    v["pass"] = all(x["pass"] for x in g.values())
+    rp = v["report"]
+    for key, a, b in (("main_minus_full", MAIN, "full"),               # 原 G3 的字面：整套对 T11d-2 的整套
+                      ("gc_minus_full", "full_gc", "full"),            # 阶段 B 的 G3 在新回合上
+                      ("det_minus_full", DET, "full"),                 # 修复用在 T11d-2 的检测上
+                      ("learned_minus_prior", MAIN, PR),               # 短板 K1
+                      ("struct_minus_main", ST, MAIN),
+                      ("structw_minus_main", STW, MAIN),               # 参照加同一档去看
+                      ("structw_minus_struct", STW, ST)):
+        rp[key] = diff(runs, mats, n_ep, a, b)
+        rp[key]["collision_delta"] = rate[a]["collision"] - rate[b]["collision"]
+        rp[key]["timeout_delta"] = rate[a]["timeout"] - rate[b]["timeout"]
+    rp["main_over_oracle"] = s[MAIN] / s["oracle"]
+    rp["struct_over_oracle"] = s[ST] / s["oracle"]
+    rp["main_over_structw"] = s[MAIN] / s[STW]
+    rp["look_frac"] = {a: float(np.mean([r[a].get("look_frac", float("nan")) for r in runs])) for a in (DET, MAIN, SH, PR, STW)}
+    rp["lag_frac"] = {a: float(np.mean([r[a].get("lag_frac", float("nan")) for r in runs])) for a in (DET, MAIN, SH, PR, STW)}
+===== b2_freeze =====
+MAIN = "full_gc_bc_at30_lk180_w15"
+EXTRA = ("B-I2R2/judge_b2.py", "B-I2R2/run_b2.sh")
+code_manifest = B.code_manifest
+check = B.check                                           # 逐项核对 FREEZE.json 里记下的预登记稿、代码、文件与 MLX 版本
+
+
+def artifacts() -> dict:
+    out = B.artifacts(MAIN)
+    out.update({k: B._sha(B.DC / k) for k in EXTRA})
+    return out
+
+
+def write(prereg: Path, out: Path, budget: dict, reviews: list) -> dict:
+    import mlx.core as mx
+    if "cap_total_sec" not in budget:
+        raise RuntimeError("预算要写 cap_total_sec")
+    f = {"frozen_at": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()), "main_arm": MAIN,
+         "prereg_path": str(prereg.relative_to(ROOT)), "prereg_sha256": B._sha(prereg),
+         "code": code_manifest(), "artifacts": artifacts(), "mlx": mx.__version__, "budget": budget, "reviews": reviews}
+    out.write_text(json.dumps(f, ensure_ascii=False, indent=1))
+    return f
+===== run diff =====
+--- reports/V9-DIRECTION-CHECK/B-I2R/run_b.sh	2026-11-23 07:09:09
++++ reports/V9-DIRECTION-CHECK/B-I2R2/run_b2.sh	2026-11-25 15:36:51
+@@ -1,32 +1,31 @@
+ #!/bin/bash
+-# 放大计划阶段 B 的 final 运行（预登记 reports/V9-DIRECTION-CHECK/B-I2R/PREREG.md，冻结记录 FREEZE.json）。
++# 放大计划阶段 B 重做的 final 运行（预登记 reports/V9-DIRECTION-CHECK/B-I2R2/PREREG.md，冻结记录 FREEZE.json）。
+ # 守卫：
+-#   1. b_freeze.py check：代码清单（传递闭包）、权重与结果文件、预登记稿、MLX 版本都要与冻结记录一致，否则不跑；
++#   1. b2_freeze.py check：代码清单（传递闭包）、权重与结果文件、预登记稿、MLX 版本都要与冻结记录一致，否则不跑；
+ #      t11e2.py 在生成 final 回合之前还会再核对一次；
+ #   2. 输出目录已有 results.json 就不跑（不覆盖）；
+ #   3. Preview 在运行就不跑（会触发 GPU 复位）；
+ #   4. 总时长上限取 FREEZE.json 的 budget.cap_total_sec，超时就杀掉并记账；
+ #   5. m0-worker 锁忙（退出码 75）就等 30 秒重试，等待时间不计入预算。
+-# 用法：caffeinate -i bash reports/V9-DIRECTION-CHECK/B-I2R/run_b.sh
++# 用法：caffeinate -i bash reports/V9-DIRECTION-CHECK/B-I2R2/run_b2.sh
+ set -u
+ cd "$(dirname "$0")/../../.."
+ PY=${B_PY:-.venv/bin/python}
+-D=reports/V9-DIRECTION-CHECK/B-I2R
++D=reports/V9-DIRECTION-CHECK/B-I2R2
+ FREEZE=$D/FREEZE.json
+ OUT=$D/final
+ LEDGER=$D/ledger.txt
+ [ -f $FREEZE ] || { echo "没有冻结记录 $FREEZE"; exit 2; }
+-$PY $D/b_freeze.py check --freeze $FREEZE || exit 1
++$PY $D/b2_freeze.py check --freeze $FREEZE || exit 1
+ if [ -f $OUT/results.json ]; then echo "$OUT 已有结果，不覆盖" | tee -a $LEDGER; exit 5; fi
+ if pgrep -x Preview > /dev/null; then echo "Preview 在运行，先关掉"; exit 3; fi
+ read -r MAIN CAP <<< "$($PY -c "import json; f=json.load(open('$FREEZE')); print(f['main_arm'], int(f['budget']['cap_total_sec']))")"
+-PDIR=""
+-case $MAIN in *_vp*) PDIR="--pdir a3-pillar";; esac
+-ARMS="oracle,struct90m,full,$MAIN,${MAIN}_shift,${MAIN}_prior"
++[ "$MAIN" = full_gc_bc_at30_lk180_w15 ] || { echo "冻结记录的主臂不是 full_gc_bc_at30_lk180_w15"; exit 2; }
++ARMS="oracle,struct90m,struct90m_lk180_w15,full,full_gc,full_bc_at30_lk180_w15,$MAIN,${MAIN}_shift,${MAIN}_prior"
+ echo "$(date -u +%FT%TZ) 开始 final：主臂 $MAIN，臂 $ARMS，上限 ${CAP}s" | tee -a $LEDGER
+ while true; do
+   start=$(date +%s)
+-  $PY reports/V9-DIRECTION-CHECK/T10/t11e2.py --out $OUT --arms $ARMS --gdir t11g-b $PDIR --episodes-from b-final \
++  $PY reports/V9-DIRECTION-CHECK/T10/t11e2.py --out $OUT --arms $ARMS --gdir t11g-b --episodes-from b2-final --seeds 0,1,2 \
+     --episodes 300 --freeze $FREEZE > $D/final.stdout 2>&1 &
+   pid=$!
+   killed=0
+@@ -42,4 +41,5 @@
+ done
+ [ $killed -eq 1 ] && exit 4
+ [ $rc -eq 0 ] || exit $rc
+-$PY $D/judge_b.py --results $OUT/results.json --main $MAIN --out $OUT/verdict.json | tee $OUT/judge.txt
++$PY $D/b2_freeze.py check --freeze $FREEZE | tee -a $LEDGER
++$PY $D/judge_b2.py --results $OUT/results.json --expect b2-final --out $OUT/verdict.json | tee $OUT/judge.txt
+===== board lines =====
+### 阶段 B 重做细化（11-25，用户选「并入重做阶段 B」；门与做法在 dev 之前定）　B-I2R2
+- **预登记：** [B-I2R2/PREREG.md](B-I2R2/PREREG.md)（r1，只填了 dev 实测）。阶段 B（`B-I2R/`）的 G3 不过是已登记的结果，不覆盖、不重读。
+- **用户定的三件事：**
+  - 把修复 R4（被挡检测 `_bc`）与 R7-b（限速主动去看 `_lk180_w15`）并入主线；主臂 M = full_gc_bc_at30_lk180_w15；
+  - **G3 改比较臂、不改门槛：** 同一套规划与相机下只比检测，M − D ≥ 0.05 且区间下界 > 0，D = full_bc_at30_lk180_w15（T11d-2 的检测）；G4 也对 D 比；
+  - **新加 G5：** M − full_gc ≥ 0.05 且区间下界 > 0，量修复本身；转速每步 15°。
+- **门：** G1 M / struct90m ≥ 0.85；G2 M_shift / M ≥ 0.95；G3、G4、G5 见上。区间按回合整簇重抽样，4000 次，随机种子 0。
+- **臂（9 个）：** oracle、struct90m、struct90m_lk180_w15（只报告）、full（只报告）、full_gc、D、M、M_shift、M_prior。
+- **回合：** dev `dirchk-b2-dev` 100 个（[20261134, i]），final `dirchk-b2-final` 300 个（[20261135, i]），3 个种子；两个都没用过。
+- **预算：** dev 实测 4364 秒；final 按 dev 外推约 11000 秒，上限 18000 秒不变。
+- **dev（`B-I2R2/dev/`，不算证据、不改门）：**
+  - oracle 1.00，9 个臂都跑完，复现一致；
+  - 读数：G1 1.023、G2 1.037、G4 0.486、G5 +0.080 [+0.030, +0.130]；
+  - **G3 +0.043 [+0.000, +0.090]，按门槛读不过**，final 上过不过事先说不准；
+  - struct90m_lk180_w15 0.957 比 M 0.900 高 0.057。
+- **代码：** t11e2 加 `b2-dev`、`b2-final` 两个分区，守卫在生成回合之前：只许九个登记的臂、不许子集与记录开关、final 要齐臂与规模并核对冻结；复现日志按 A42 改成按回合号比。冻结工具 `b2_freeze.py` 沿用 `b_freeze` 的传递闭包，另把 `judge_b2.py`、`run_b2.sh` 也冻结。冻结前送非作者复核。
+- **怎么读：** 五条门各自报「过 / 不过」；有门不过，按规矩 5 不进阶段 C，报告用户再定。五条都过，也只说「集成 I2 加被挡检测与限速主动去看，在这个小世界里得到确认性支持」。
+===== prereg gates =====
+| 编号 | 主张 | 门 |
+|---|---|---|
+| G1 | 去掉真值依赖后，合跑仍接近结构化参照 | M / struct90m ≥ 0.85 |
+| G2 | 换外观不掉 | M_shift / M ≥ 0.95 |
+| G3 | 盘心回归加投票聚类的检测，胜过 T11d-2 的检测（同一套规划与相机） | M − D ≥ 0.05，且区间下界 > 0 |
+| G4 | 近处速度更准（同一套规划与相机） | 3 米内速度误差（各种子中位数的平均）：M / D ≤ 0.75 |
+| G5 | 被挡检测加限速主动去看，比阶段 B 的主臂强 | M − full_gc ≥ 0.05，且区间下界 > 0 |
+
+- G1 的参照仍是原样的 struct90m，不加去看，与阶段 B 相同。
+- **主臂部署时不用的真值：** 真值位姿、已知柱子地图、模拟器训练的动力学标签、结构化的盘检测。结构化柱子观测仍保留，见 §3。
+- **只报告、不设门：**
+  - **原 G3 的字面：** M − full（新的整套对 T11d-2 的整套）；
+  - **阶段 B 的 G3 在新回合上：** full_gc − full；
+  - **修复用在 T11d-2 的检测上：** D − full；
+  - **学到的动力学对手写规则：** M − M_prior，这是短板 K1；
+  - **离参照：** struct90m − M；struct90m_lk180_w15 − M（参照加同一档去看）；struct90m_lk180_w15 − struct90m；
+  - **其他比值：** M / oracle，struct90m / oracle，M / struct90m_lk180_w15；
+  - **各臂的撞上、超时；** 转头的步占比、相机没转到想看的朝向的步占比；
+  - **状态与检测：** 位姿误差、地图、检测的 3 米内中位与 p90、相邻帧跳动、被挡检测的统计（t11e2 的逐臂输出）。
+- **结论怎么写：**
+  - 每条门单独报「过 / 不过」。不过的照实写，不改门、不换指标、不加种子；
+  - 五条都过，也只说「集成 I2 加被挡检测与限速主动去看，在这个小世界里得到确认性支持」，不说架构被证明正确，不说相机转速现实；
