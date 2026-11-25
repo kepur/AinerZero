@@ -1348,6 +1348,10 @@ def main() -> int:
             raise RuntimeError("阶段 B 重做只跑登记的臂：" + ",".join(B2_ARMS))
         if args.subset or args.feat or args.audit or args.trace_arms or args.skip_repro:
             raise RuntimeError("阶段 B 重做不允许 --subset、--feat、--audit、--trace-arms、--skip-repro")
+        if (args.gdir, args.gcdir, args.vdir, args.v4dir, args.pdir) != ("t11g-b", "t11g3", "t11e1b", None, None):   # 复核 A43 备注 2
+            raise RuntimeError("阶段 B 重做的读出目录固定为 --gdir t11g-b、--gcdir t11g3、--vdir t11e1b，不用 --v4dir、--pdir")
+        if (args.samples, args.steps, args.n_train_self, args.n_cal) != (20000, 1500, 400, t5.N_EVAL):
+            raise RuntimeError(f"阶段 B 重做的训练与校准规模固定为 --samples 20000 --steps 1500 --n-train-self 400 --n-cal {t5.N_EVAL}")
         if args.episodes_from == "b2-final":
             if set(arms) != set(B2_ARMS) or args.episodes != 300 or args.seeds != "0,1,2":
                 raise RuntimeError("b2-final 要齐九个登记的臂、300 个回合、种子 0,1,2")

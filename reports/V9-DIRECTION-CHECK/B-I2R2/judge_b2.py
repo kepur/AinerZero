@@ -3,6 +3,8 @@
 区间按回合整簇重抽样：三个种子跑的是同一批回合，同一回合在不同种子之间不独立。每次有放回地抽同样多的回合，
 在抽中的回合 × 三个种子上重算统计量；4000 次，每个统计量各用一个新的随机数发生器（种子 0），95% 百分位区间。
 配对胜负：同一种子、同一回合上，A 成功而 B 不成功算 A 胜；只报告。
+点估计按成功数算：差是成功数之差除以总格数，比是成功数之比。这样恰好等于门槛时按「≥」判过，不会因为
+mean(a) − mean(b) 的浮点减法落到门槛下面一档（复核 A43 备注 1）。区间仍按均值之差重抽样，只和 0 比。
 
 五条门（主臂 M = full_gc_bc_at30_lk180_w15）：
   G1 M / struct90m ≥ 0.85（点估计）；
@@ -54,9 +56,13 @@ def boot(stat, mats, n_ep):
     return float(lo), float(hi)
 
 
+def count(mats, a):
+    return int(mats[a].sum())
+
+
 def diff(runs, mats, n_ep, a, b):
     w, l = paired(runs, a, b)
-    return {"a": a, "b": b, "value": float(mats[a].mean() - mats[b].mean()),
+    return {"a": a, "b": b, "value": (count(mats, a) - count(mats, b)) / mats[a].size,   # 按成功数，见文首
             "ci": boot(lambda m: m[a].mean() - m[b].mean(), mats, n_ep), "paired": [w, l]}
 
 
@@ -82,9 +88,9 @@ def judge(res: dict, expect: str) -> dict:
     v = {"expect": expect, "n_seeds": len(runs), "n_episodes": n_ep, "success": s, "outcomes": rate, "vel_err": ve,
          "repro_t11d2_full_first20": [r.get("repro_t11d2_full_first20") for r in runs], "gates": {}, "report": {}}
     g = v["gates"]
-    g["G1_ratio_struct"] = {"value": s[MAIN] / s[ST], "ci": boot(lambda m: m[MAIN].mean() / m[ST].mean(), mats, n_ep), "threshold": 0.85}
+    g["G1_ratio_struct"] = {"value": count(mats, MAIN) / count(mats, ST), "ci": boot(lambda m: m[MAIN].mean() / m[ST].mean(), mats, n_ep), "threshold": 0.85}
     g["G1_ratio_struct"]["pass"] = bool(g["G1_ratio_struct"]["value"] >= 0.85)
-    g["G2_ratio_shift"] = {"value": s[SH] / s[MAIN], "ci": boot(lambda m: m[SH].mean() / m[MAIN].mean(), mats, n_ep), "threshold": 0.95}
+    g["G2_ratio_shift"] = {"value": count(mats, SH) / count(mats, MAIN), "ci": boot(lambda m: m[SH].mean() / m[MAIN].mean(), mats, n_ep), "threshold": 0.95}
     g["G2_ratio_shift"]["pass"] = bool(g["G2_ratio_shift"]["value"] >= 0.95)
     g["G3_detection_same_planner"] = diff(runs, mats, n_ep, MAIN, DET) | {"threshold": 0.05}
     g["G4_vel_ratio_same_planner"] = {"value": ve[MAIN] / ve[DET], "threshold": 0.75}
@@ -104,9 +110,9 @@ def judge(res: dict, expect: str) -> dict:
         rp[key] = diff(runs, mats, n_ep, a, b)
         rp[key]["collision_delta"] = rate[a]["collision"] - rate[b]["collision"]
         rp[key]["timeout_delta"] = rate[a]["timeout"] - rate[b]["timeout"]
-    rp["main_over_oracle"] = s[MAIN] / s["oracle"]
-    rp["struct_over_oracle"] = s[ST] / s["oracle"]
-    rp["main_over_structw"] = s[MAIN] / s[STW]
+    rp["main_over_oracle"] = count(mats, MAIN) / count(mats, "oracle")
+    rp["struct_over_oracle"] = count(mats, ST) / count(mats, "oracle")
+    rp["main_over_structw"] = count(mats, MAIN) / count(mats, STW)
     rp["look_frac"] = {a: float(np.mean([r[a].get("look_frac", float("nan")) for r in runs])) for a in (DET, MAIN, SH, PR, STW)}
     rp["lag_frac"] = {a: float(np.mean([r[a].get("lag_frac", float("nan")) for r in runs])) for a in (DET, MAIN, SH, PR, STW)}
     return v

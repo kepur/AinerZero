@@ -5,6 +5,7 @@ set -u
 cd "$(dirname "$0")/../../.."
 D=reports/V9-DIRECTION-CHECK/B-I2R2
 O=$(mktemp -d)
+G="--gdir t11g-b"   # run_b2.sh 带的读出目录；缺它或换掉的用例把 G 置空或另给
 ALL=oracle,struct90m,struct90m_lk180_w15,full,full_gc,full_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15_shift,full_gc_bc_at30_lk180_w15_prior
 {
   echo "# $(date -u +%FT%TZ) t11e2 $(shasum -a 256 reports/V9-DIRECTION-CHECK/T10/t11e2.py | cut -c1-12)"
@@ -18,9 +19,19 @@ ALL=oracle,struct90m,struct90m_lk180_w15,full,full_gc,full_bc_at30_lk180_w15,ful
            "--episodes-from b2-final --arms $ALL --episodes 300" \
            "--episodes-from b2-final --arms $ALL --episodes 30 --freeze $O/x.json" \
            "--episodes-from b2-final --arms $ALL --episodes 300 --seeds 0,1 --freeze $O/x.json" \
-           "--episodes-from b2-final --arms $ALL --episodes 300 --freeze $O/missing.json"; do
-    echo "== $c"
-    .venv/bin/python reports/V9-DIRECTION-CHECK/T10/t11e2.py --out $O/o $c 2>&1 | tail -1
+           "--episodes-from b2-final --arms $ALL --episodes 300 --freeze $O/missing.json" \
+           "--episodes-from b2-dev --arms full --subset $O/subset.json" \
+           "--episodes-from b2-dev --arms full --feat" \
+           "--episodes-from b2-dev --arms full --gcdir t11g-b" \
+           "--episodes-from b2-dev --arms full --vdir t11e1" \
+           "--episodes-from b2-dev --arms full --pdir a3" \
+           "--episodes-from b2-dev --arms full --samples 100" \
+           "--episodes-from b2-dev --arms full --n-cal 5" \
+           "NOGDIR --episodes-from b2-dev --arms full" \
+           "NOGDIR --episodes-from b2-final --arms $ALL --episodes 300 --freeze $O/x.json"; do
+    G="--gdir t11g-b"; case "$c" in NOGDIR*) G=""; c=${c#NOGDIR };; esac
+    echo "== $G $c"
+    .venv/bin/python reports/V9-DIRECTION-CHECK/T10/t11e2.py --out $O/o $G $c 2>&1 | tail -1
     echo "exit ${PIPESTATUS[0]}；日志里的 [data] 行（生成过回合才有）：$(grep -c '^\[data\]' $O/o/log.txt 2> /dev/null)"
     rm -rf $O/o
   done
