@@ -68,7 +68,8 @@ A3C_NS = "dirchk-a3c-eval"
 R1_NS = "dirchk-r1-eval"                                 # 修复 R1：拆 struct90m − full_gc 的诊断回合（BOARD「修复 R1 细化」）
 R2_NS = "dirchk-r2-eval"                                 # 修复 R2：到达容差的确认段（BOARD「修复 R2 细化」）
 R3_NS = "dirchk-r3-eval"                                 # 修复 R4：被挡检测的确认段（BOARD「修复 R4 细化」）
-R4_NS = "dirchk-r4-eval"                                 # 修复 R6：按成员分布规划的确认段（BOARD「修复 R6 细化」）
+R4_NS = "dirchk-r4-eval"                                 # 修复 R6：按成员分布规划的确认段（BOARD「修复 R6 细化」）；R7 用了它
+R5_NS = "dirchk-r5-eval"                                 # 修复 R7-b：转速上限的确认段（BOARD「修复 R7-b 细化」）
 # 修复 R4（被挡检测，只用已有的观测）：_bd{n}，先验 π = n / 1000。上一步走了 cmd 时，这一步的结构化柱子观测按自建地图合成一个位姿观测，
 # 比「走了」（均值 a_est，方差 P + R）和「被挡」（均值 a_est − cmd，方差 P − 0.02² + R）两个假设的似然，得后验 p0；
 # 再把两个假设按 p0 合成一个高斯（均值加权，方差含两均值之差），然后照常做位姿修正。
@@ -106,7 +107,7 @@ REACH_LO, REACH_HI = t11a.PLAN_REACH, t10.REACH
 def diag_base(arm: str) -> str:
     for t in DIAG_TOKENS + ("_r40t",):
         arm = arm.replace(t, "")
-    return re.sub(r"_(at|bd|rs|pm|lk)\d+|_bc|_gp|_tt", "", arm)   # 修复 R5：_bc、_bd{n}、_rs{n}、_gp、_tt 也是诊断记号；R6：_pm{n}；R7：_lk{n}
+    return re.sub(r"_(at|bd|rs|pm|lk|w)\d+|_bc|_gp|_tt", "", arm)   # 修复 R5：_bc、_bd{n}、_rs{n}、_gp、_tt 也是诊断记号；R6：_pm{n}；R7：_lk{n}；R7-b：_w{n}
 
 
 # 修复 R5 诊断（拆剩下的 0.030）：TRACE 为真时，run_full / run_struct 逐步记一行（见 trace_row），不改任何行为、不耗随机数；
@@ -287,6 +288,15 @@ def choose_gaze(tracker, a, a_next, fwd, pref, chosen, pred, lim):
     off = E.wrap(math.atan2(q[1] - a_next[1], q[0] - a_next[0]) - fwd)
     g = fwd + max(-lim, min(lim, off))
     return (g, j) if tracker._in_region(q, a_next, g) else (fwd, None)
+
+
+# 修复 R7-b（转速上限）：_lk{L}_w{w} 相机相对身体（走的方向）的角度「脖子」每步最多转 w 度；身体照旧每步可任意转。
+def neck_step(n, body, gaze, w):
+    """n：上一步的脖子角（相机 − 身体）；body：这一步之后的身体朝向；gaze：choose_gaze 给的朝向；w：每步最多转多少（弧度）。
+    返回 (新的脖子角, 相机朝向)。往前看时 gaze 即身体朝向（不走时即原相机朝向），脖子朝 0 或原角度转回。"""
+    dn = E.wrap(E.wrap(gaze - body) - n)
+    n2 = E.wrap(n + max(-w, min(w, dn)))
+    return n2, body + n2
 
 
 def plan_tol(a, goal, field, pillars, pred, reach, tie=True):
@@ -629,13 +639,15 @@ def record(tracker, rec, t, ep, a_true, a_est, cf_models):
     return prev_near
 
 
-def run_struct(ep, start, goal, model, rng, cf_models, lk=None):
-    """照抄 t11c2b.run_episode 的 struct90m（同 t11e_diag），只多记录。lk：修复 R7 的 L（弧度），None 即原样。"""
-    rec = {"near": 0, "trk": [], "cf": [], "n_look": 0}
+def run_struct(ep, start, goal, model, rng, cf_models, lk=None, wl=None):
+    """照抄 t11c2b.run_episode 的 struct90m（同 t11e_diag），只多记录。lk：修复 R7 的 L（弧度），None 即原样；
+    wl：修复 R7-b 的每步转速上限（弧度），None 即不限。"""
+    rec = {"near": 0, "trk": [], "cf": [], "n_look": 0, "n_lag": 0}
     pil = ep.pillars
     field = t10.distance_field(goal, pil)
     a = start.copy()
     heading = math.atan2(goal[1] - a[1], goal[0] - a[0])
+    body, neck = heading, 0.0                             # 修复 R7-b：身体朝向与脖子角
     tracker = t11c2b.ManagedTracker(model, pil, rng, lambda r: W.SIGMA, t11c2b.REGION["struct90m"])
     for t in range(t10.MAX_STEPS):
         z = t11c2.detect90(a, heading, ep.steps[t].positions, pil, rng)
@@ -656,8 +668,13 @@ def run_struct(ep, start, goal, model, rng, cf_models, lk=None):
         if s > 0:
             heading = h
             a = a + np.array([math.cos(h), math.sin(h)]) * s
+            body = h
         if lk is not None:
-            heading = gaze
+            if wl is None:
+                heading = gaze
+            else:                                         # 修复 R7-b
+                neck, heading = neck_step(neck, body, gaze, wl)
+                rec["n_lag"] += abs(E.wrap(heading - gaze)) > 1e-6
         dn = np.linalg.norm(ep.steps[t + 1].positions - a, axis=-1)
         rec["steps"] = t + 1                              # 修复 R5-b：用了几步
         if dn.min() < t10.HIT:
@@ -679,6 +696,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     a_true = start.copy()
     a_est, P = start.copy(), 0.0
     heading = math.atan2(goal[1] - start[1], goal[0] - start[0])
+    body, neck = heading, 0.0                             # 修复 R7-b：身体朝向与脖子角
     est_map: list[list] = []
     sig_c, sig_s = sig_table
     tp = "_tp" in arm                                     # 放大计划 A2：每步把估计位姿换成真值位姿（诊断）
@@ -709,6 +727,11 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     if lk is not None and not (int(mlk.group(1)) <= 180 and at_k is not None and pstar is None and not (gp or tt or vel)):
         raise ValueError("_lk 的 L 要在 [0, 180] 内，只接在 _at 臂上，不与 _pm、_gp、_tt、速度读出同用")
     rec["n_look"] = 0
+    mw = re.search(r"_w(\d+)", arm)                       # 修复 R7-b：脖子每步最多转 w 度（只接在 _lk 上）
+    wl = math.radians(int(mw.group(1))) if mw else None
+    if wl is not None and not (lk is not None and 1 <= int(mw.group(1)) <= 180):
+        raise ValueError("_w 的 w 要在 [1, 180] 内，只接在 _lk 臂上")
+    rec["n_lag"] = 0
     mbd = re.search(r"_bd(\d+)", arm)                     # 修复 R4：被挡检测，先验 π = n / 1000
     bd_pi = int(mbd.group(1)) / 1000 if mbd else None
     if bd_pi is not None and not 0 < bd_pi < 1:
@@ -1045,6 +1068,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
         last_cmd, last_blk = None, False
         if s > 0:
             heading = h
+            body = h                                      # 修复 R7-b
             cmd = np.array([math.cos(h), math.sin(h)]) * s
             ego_disp = cmd
             rec["n_move"] += 1
@@ -1076,7 +1100,11 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                         KS[:2, :2] -= t11a.MOTION_SIGMA ** 2 * np.eye(2)
                     P = max(P - t11a.MOTION_SIGMA ** 2, 0.0)
         if lk is not None:                                # 修复 R7：相机朝向与走的方向分开
-            heading = gaze
+            if wl is None:
+                heading = gaze
+            else:                                         # 修复 R7-b：脖子每步最多转 wl
+                neck, heading = neck_step(neck, body, gaze, wl)
+                rec["n_lag"] += abs(E.wrap(heading - gaze)) > 1e-6
         rec["pose_err"].append(float(np.linalg.norm(a_est - a_true)))
         rec["steps"] = t + 1                              # 修复 R5-b：用了几步
         dn = np.linalg.norm(ep.steps[t + 1].positions - a_true, axis=-1)
@@ -1150,6 +1178,7 @@ def summarize(res, sec):
                                        "frac_est_within_04": float(np.mean([e[1] < REACH_HI for e in to]))}
     if "n_look" in res[0][1] and res[0][1].get("steps") is not None:   # 修复 R7：转头去看的步占比
         v["look_frac"] = sum(r[1]["n_look"] for r in res) / max(sum(r[1]["steps"] for r in res), 1)
+        v["lag_frac"] = sum(r[1].get("n_lag", 0) for r in res) / max(sum(r[1]["steps"] for r in res), 1)   # 修复 R7-b：相机没转到想看的朝向的步
     if "n_move" in res[0][1]:                                # 修复 R4：每步被挡的先验要用的走动步数
         v["moves_per_ep"] = float(np.mean([r[1]["n_move"] for r in res]))
         v["blocked_per_move"] = sum(r[1]["blocked"] for r in res) / max(sum(r[1]["n_move"] for r in res), 1)
@@ -1251,7 +1280,7 @@ def main() -> int:
     ap.add_argument("--pdir", default=None, help="视觉柱子检测的目录（T5 下，放大计划 A3），带 _vp 的臂用")
     ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
     ap.add_argument("--freeze", type=Path, default=None, help="阶段 B final：冻结记录，核对不一致就不跑")
-    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2", "r3", "r4"), default="t11e",
+    ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2", "r3", "r4", "r5"), default="t11e",
                     help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
     ap.add_argument("--subset", type=Path, default=None,
                     help="修复 R5：只跑这些回合，JSON {种子: [回合号]}；每回合的随机数仍按原回合号取，结局可与整段逐回合比")
@@ -1292,7 +1321,8 @@ def main() -> int:
              "r1": lambda i: setup_episode(i, R1_NS, 20261129),
              "r2": lambda i: setup_episode(i, R2_NS, 20261130),
              "r3": lambda i: setup_episode(i, R3_NS, 20261131),
-             "r4": lambda i: setup_episode(i, R4_NS, 20261132)}[args.episodes_from]
+             "r4": lambda i: setup_episode(i, R4_NS, 20261132),
+             "r5": lambda i: setup_episode(i, R5_NS, 20261133)}[args.episodes_from]
     if args.episodes_from == "b-final":                    # 登记段：先核对冻结，再生成 final 回合
         if args.freeze is None:
             raise RuntimeError("b-final 只能带 --freeze 跑")
@@ -1343,7 +1373,7 @@ def main() -> int:
             raise RuntimeError(f"{args.pdir} 各种子的柱子解码参数不同")
         A3.PIL_THR, A3.PCL_R, A3.PCL_MIN, A3.FALLBACK = dec["thr"], dec["cluster_r"], dec["cluster_min"], dec["fallback"]
     ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS, "a3c": A3C_NS, "b-dev": B_DEV_NS,
-          "b-final": B_FINAL_NS, "r1": R1_NS, "r2": R2_NS, "r3": R3_NS, "r4": R4_NS}[args.episodes_from]
+          "b-final": B_FINAL_NS, "r1": R1_NS, "r2": R2_NS, "r3": R3_NS, "r4": R4_NS, "r5": R5_NS}[args.episodes_from]
     log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
     t11d2_ref = {r["seed"]: r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"]}
@@ -1470,12 +1500,16 @@ def main() -> int:
                     res = [(o["outcome"], {"near": 0, "trk": [], "cf": []}, None)
                            for o in (t10.run_episode("oracle", ep, s, g, m_self, np.random.default_rng([seed, i, 14]))
                                      for i, (ep, s, g) in sel)]
-                elif arm == "struct90m" or re.fullmatch(r"struct90m_lk\d+", arm):   # 修复 R7：struct90m_lk{L} 只作参照
+                elif arm == "struct90m" or re.fullmatch(r"struct90m_lk\d+(_w\d+)?", arm):   # 修复 R7：struct90m_lk{L} 只作参照；R7-b：_w{w}
                     cfm = {"learned": m_sim, "prior": Mo.bounce}
-                    lk_s = math.radians(int(arm.split("_lk")[1])) if "_lk" in arm else None
+                    mm = re.fullmatch(r"struct90m(?:_lk(\d+))?(?:_w(\d+))?", arm)
+                    lk_s = math.radians(int(mm.group(1))) if mm.group(1) else None
+                    w_s = math.radians(int(mm.group(2))) if mm.group(2) else None
                     if lk_s is not None and lk_s > math.pi + 1e-9:
                         raise ValueError("_lk 的 L 要在 [0, 180] 内")
-                    res = [run_struct(ep, s, g, m_sim, np.random.default_rng([seed, i, 12]), cfm, lk_s)
+                    if w_s is not None and not (1 <= int(mm.group(2)) <= 180):
+                        raise ValueError("_w 的 w 要在 [1, 180] 内")
+                    res = [run_struct(ep, s, g, m_sim, np.random.default_rng([seed, i, 12]), cfm, lk_s, w_s)
                            for i, (ep, s, g) in sel]
                 else:
                     model = Mo.bounce if arm.endswith("_prior") else (m_sim if "_ms" in arm else m_self)   # _ms：修复 R1
