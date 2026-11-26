@@ -747,13 +747,13 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     lk = math.radians(int(mlk.group(1))) if mlk else None
     if lk is not None and not (int(mlk.group(1)) <= 180 and at_k is not None and pstar is None and not vel):   # 阶段 C1-c：放开 _gp、_tt
         raise ValueError("_lk 的 L 要在 [0, 180] 内，只接在 _at 臂上，不与 _pm、速度读出同用")
-    if lk is not None and (gp or tt) and wl is None:
-        raise ValueError("_gp、_tt 与 _lk 同用时要带 _w（阶段 C1-c 只诊断限速的主臂）")
     rec["n_look"] = 0
     mw = re.search(r"_w(\d+)", arm)                       # 修复 R7-b：脖子每步最多转 w 度（只接在 _lk 上）
     wl = math.radians(int(mw.group(1))) if mw else None
     if wl is not None and not (lk is not None and 1 <= int(mw.group(1)) <= 180):
         raise ValueError("_w 的 w 要在 [1, 180] 内，只接在 _lk 臂上")
+    if lk is not None and (gp or tt) and wl is None:
+        raise ValueError("_gp、_tt 与 _lk 同用时要带 _w（阶段 C1-c 只诊断限速的主臂）")
     rec["n_lag"] = 0
     mbd = re.search(r"_bd(\d+)", arm)                     # 修复 R4：被挡检测，先验 π = n / 1000
     bd_pi = int(mbd.group(1)) / 1000 if mbd else None
