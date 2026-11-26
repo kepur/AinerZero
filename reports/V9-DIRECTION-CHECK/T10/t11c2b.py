@@ -145,7 +145,7 @@ def fit_sigma(net, calib, cal):
         o = t11c1c.infer(net, fr[kind])
         for k in range(len(o)):
             ego, dist = t11c1c.D.ego_of(ag[k], ps[k])
-            ok = [j for j in range(6) if vs[k, j] >= t11c1.MIN_VIS and dist[j] <= 7.5]
+            ok = [j for j in range(vs.shape[1]) if vs[k, j] >= t11c1.MIN_VIS and dist[j] <= 7.5]
             if not ok:
                 continue
             for d, _, _ in t11c1c.calibrated(o[k], *calib):

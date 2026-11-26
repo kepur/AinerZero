@@ -66,7 +66,7 @@ def tails(dets_all, agent, pos, vis):
     errs = []
     for k, dets in enumerate(dets_all):
         ego, dist = D.ego_of(agent[k], pos[k])
-        true_idx = [j for j in range(6) if vis[k, j] >= t11c1.MIN_VIS and dist[j] <= 7]
+        true_idx = [j for j in range(vis.shape[1]) if vis[k, j] >= t11c1.MIN_VIS and dist[j] <= 7]
         keep = [d for d, _ in dets if math.hypot(*d) <= 7.5]
         if not keep or not true_idx:
             continue

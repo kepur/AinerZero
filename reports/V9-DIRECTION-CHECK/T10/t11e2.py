@@ -76,6 +76,17 @@ B2_MAIN = "full_gc_bc_at30_lk180_w15"
 B2_ARMS = ("oracle", "struct90m", "struct90m_lk180_w15", "full", "full_gc", "full_bc_at30_lk180_w15",
            B2_MAIN, B2_MAIN + "_shift", B2_MAIN + "_prior")
 STAGE_B = ("b-dev", "b-final", "b2-dev", "b2-final")
+# 阶段 C1（BOARD「阶段 C1 细化」，探索）：盘数 --n-disks（6 → 12），新命名空间；12 个盘用板上写的名字，别的盘数加后缀 -n{盘数}。
+# 随世界取数据的环节在新世界上重做：动力学训练世界、σ(r) 校准集；检测器、距离校准、速度读出冻结。
+# _phys：诊断上限臂，过程模型与预测用模拟器的真实物理（真值依赖，不是系统臂）。
+C1_EXPLORE_NS, C1_TRAIN_NS, C1_CAL_NS = "dirchk-c1-explore", "dirchk-c1-train", "dirchk-c1-cal"
+C1_SEED0 = 20261136
+C1_DISKS = (10, 12)
+C1_ARMS = ("oracle", "struct90m_lk180_w15", B2_MAIN, B2_MAIN + "_prior", B2_MAIN + "_phys")
+
+
+def c1_ns(base, n_disks):
+    return base if n_disks == 12 else f"{base}-n{n_disks}"
 # 修复 R4（被挡检测，只用已有的观测）：_bd{n}，先验 π = n / 1000。上一步走了 cmd 时，这一步的结构化柱子观测按自建地图合成一个位姿观测，
 # 比「走了」（均值 a_est，方差 P + R）和「被挡」（均值 a_est − cmd，方差 P − 0.02² + R）两个假设的似然，得后验 p0；
 # 再把两个假设按 p0 合成一个高斯（均值加权，方差含两均值之差），然后照常做位姿修正。
@@ -380,7 +391,7 @@ def fit_sigma_g(pnet, gnet, cal_g, cal, decode=TG.raw_G):
         ob, og = t11c1c.infer(pnet, fr[kind]), t11c1c.infer(gnet, fr[kind])
         for k in range(len(ob)):
             ego, dist = t11c1c.D.ego_of(ag[k], ps[k])
-            ok = [j for j in range(6) if vs[k, j] >= t11c1.MIN_VIS and dist[j] <= 7.5]
+            ok = [j for j in range(vs.shape[1]) if vs[k, j] >= t11c1.MIN_VIS and dist[j] <= 7.5]
             if not ok:
                 continue
             for d, _ in TG.apply_calib(decode(ob[k], og[k]), cal_g):
@@ -424,9 +435,9 @@ def sharpen(z, tm, mode, rng):
     return out
 
 
-def setup_episode(i, ns=EVAL_NS, seed0=20261123):
-    """同 t10.setup_episode，只换命名空间与起终点随机数（T11g-3 回路：dirchk-t11g3-eval、[20261124, i]）。"""
-    ep = W.generate_episode(ns, i, 6)
+def setup_episode(i, ns=EVAL_NS, seed0=20261123, n_disks=6):
+    """同 t10.setup_episode，只换命名空间与起终点随机数（T11g-3 回路：dirchk-t11g3-eval、[20261124, i]）；阶段 C1 另换盘数。"""
+    ep = W.generate_episode(ns, i, n_disks)
     rng = np.random.default_rng([seed0, i])
     pil = ep.pillars
     while True:
@@ -1287,13 +1298,14 @@ def main() -> int:
     ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
     ap.add_argument("--freeze", type=Path, default=None, help="阶段 B final：冻结记录，核对不一致就不跑")
     ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2", "r3", "r4", "r5",
-                                                     "b2-dev", "b2-final"), default="t11e",
+                                                     "b2-dev", "b2-final", "c1-explore"), default="t11e",
                     help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
     ap.add_argument("--subset", type=Path, default=None,
                     help="修复 R5：只跑这些回合，JSON {种子: [回合号]}；每回合的随机数仍按原回合号取，结局可与整段逐回合比")
     ap.add_argument("--trace-arms", default="", help="修复 R5：这些臂逐步记录，写进 traces.json（只记录，不改行为）")
     ap.add_argument("--audit", action="store_true", help="修复 R5-b：每步核对规划看见的盘与真盘（只记录，不改行为）")
     ap.add_argument("--feat", action="store_true", help="修复 R5-c：含 --audit，另把每条已确认跟踪的特征写进 feats.npz（只记录，不改行为）")
+    ap.add_argument("--n-disks", type=int, default=6, help="阶段 C1：盘数；不是 6 时只许 --episodes-from c1-explore")
     ap.add_argument("--diagnostic-allow-unpassed-readout", action="store_true",
                     help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
     args = ap.parse_args()
@@ -1331,7 +1343,21 @@ def main() -> int:
              "r4": lambda i: setup_episode(i, R4_NS, 20261132),
              "r5": lambda i: setup_episode(i, R5_NS, 20261133),
              "b2-dev": lambda i: setup_episode(i, B2_DEV_NS, 20261134),
-             "b2-final": lambda i: setup_episode(i, B2_FINAL_NS, 20261135)}[args.episodes_from]
+             "b2-final": lambda i: setup_episode(i, B2_FINAL_NS, 20261135),
+             "c1-explore": lambda i: setup_episode(i, c1_ns(C1_EXPLORE_NS, args.n_disks), C1_SEED0, args.n_disks)}[args.episodes_from]
+    c1 = args.episodes_from == "c1-explore"
+    if (args.n_disks != 6) != c1 or (c1 and args.n_disks not in C1_DISKS):   # 守卫在生成回合之前
+        raise RuntimeError(f"盘数不是 6 只许 c1-explore，c1-explore 的盘数只许 {C1_DISKS}")
+    if c1:
+        if len(set(arms)) != len(arms) or set(arms) - set(C1_ARMS):
+            raise RuntimeError("阶段 C1 只跑板上写的臂：" + ",".join(C1_ARMS))
+        if args.subset or args.feat or args.audit or args.trace_arms or args.diagnostic_allow_unpassed_readout:
+            raise RuntimeError("阶段 C1 不允许 --subset、--feat、--audit、--trace-arms、诊断开关")
+        if (args.gdir, args.gcdir, args.vdir, args.v4dir, args.pdir) != ("t11g-b", "t11g3", "t11e1b", None, None):
+            raise RuntimeError("阶段 C1 的读出目录同阶段 B 重做：--gdir t11g-b、--gcdir t11g3、--vdir t11e1b")
+        if (args.samples, args.steps, args.n_train_self, args.n_cal) != (20000, 1500, 400, t5.N_EVAL):
+            raise RuntimeError(f"阶段 C1 的训练与校准规模同阶段 B 重做：--samples 20000 --steps 1500 --n-train-self 400 --n-cal {t5.N_EVAL}")
+        args.skip_repro = True                             # 动力学在 12 个盘的世界上训练，T11d-2 的复现不适用；6 个盘的一致性另行核对
     if args.episodes_from == "b-final":                    # 登记段：先核对冻结，再生成 final 回合
         if args.freeze is None:
             raise RuntimeError("b-final 只能带 --freeze 跑")
@@ -1364,8 +1390,10 @@ def main() -> int:
                 raise RuntimeError("冻结不一致：" + "；".join(bad))
             log("[冻结] 一致")
     episodes = [setup(i) for i in range(args.episodes)]
-    train_eps = [W.generate_episode("dirchk-t10-train", i, 6) for i in range(max(40, args.n_train_self))]
-    fr, _, ag, ps, vs = t11c1b.build(t11c1c.CAL_NS, args.n_cal, t5.EVAL_STRIDE, 3, list(t11c1c.CAL_KINDS), 8)
+    train_eps = [W.generate_episode(c1_ns(C1_TRAIN_NS, args.n_disks) if c1 else "dirchk-t10-train", i, args.n_disks)
+                 for i in range(max(40, args.n_train_self))]
+    fr, _, ag, ps, vs = t11c1b.build(c1_ns(C1_CAL_NS, args.n_disks) if c1 else t11c1c.CAL_NS, args.n_cal, t5.EVAL_STRIDE, 3,
+                                     list(t11c1c.CAL_KINDS), 8, n_disks=args.n_disks)
     cal_runs = json.loads((HERE.parent / "T5" / "t11c1c" / "results.json").read_text())["runs"]
     v_runs = json.loads((HERE.parent / "T5" / args.vdir / "results.json").read_text())
     has4 = any("_v4" in a for a in arms)
@@ -1403,7 +1431,7 @@ def main() -> int:
         A3.PIL_THR, A3.PCL_R, A3.PCL_MIN, A3.FALLBACK = dec["thr"], dec["cluster_r"], dec["cluster_min"], dec["fallback"]
     ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS, "a3c": A3C_NS, "b-dev": B_DEV_NS,
           "b-final": B_FINAL_NS, "r1": R1_NS, "r2": R2_NS, "r3": R3_NS, "r4": R4_NS, "r5": R5_NS,
-          "b2-dev": B2_DEV_NS, "b2-final": B2_FINAL_NS}[args.episodes_from]
+          "b2-dev": B2_DEV_NS, "b2-final": B2_FINAL_NS, "c1-explore": c1_ns(C1_EXPLORE_NS, args.n_disks)}[args.episodes_from]
     log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
     t11d2_ref = {r["seed"]: r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"]}
@@ -1543,7 +1571,13 @@ def main() -> int:
                            for i, (ep, s, g) in sel]
                 else:
                     model = Mo.bounce if arm.endswith("_prior") else (m_sim if "_ms" in arm else m_self)   # _ms：修复 R1
+                    if arm.endswith("_phys"):                # 阶段 C1：真实物理上限臂
+                        if not c1:
+                            raise ValueError("_phys 只在阶段 C1 用")
+                        model = Mo.true_physics
                     cfm = {"learned": m_self, "prior": Mo.bounce} if arm in CF_ARMS else None
+                    if c1 and arm == B2_MAIN:                # 阶段 C1：主臂另记三个模型的回路内反事实（不耗随机数）
+                        cfm = {"learned": m_self, "prior": Mo.bounce, "phys": Mo.true_physics}
                     eqa = "_eq" in arm                       # 修复 R1-c：主随机数流同 struct90m，执行噪声另用一条
                     if mrs and eqa:
                         raise ValueError("_rs 不与 _eq 同用")

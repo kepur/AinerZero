@@ -59,13 +59,14 @@ def center_labels(ids, agent, positions):
 
 def render_job_g(job):
     """与 t11c1b.render_det_b 相同的帧与标签，另返回盘心标签。"""
-    ns, ep_idx, stride, offset, kinds = job
-    ep = t5.W4.generate_episode(ns, ep_idx, 6, steps=t5.STEPS)
+    ns, ep_idx, stride, offset, kinds, *rest = job
+    nd = rest[0] if rest else 6                           # 阶段 C1：盘数，缺省 6
+    ep = t5.W4.generate_episode(ns, ep_idx, nd, steps=t5.STEPS)
     ts = list(range(offset, t5.STEPS, stride))
     out = {k: np.zeros((len(ts), 2, 224, 224, 3), np.uint8) for k in kinds}
     lab = np.zeros((len(ts), 14, 14, 5), np.float32)
     clab = np.zeros((len(ts), 14, 14, 2), np.float32)
-    agent = np.zeros((len(ts), 3)); pos = np.zeros((len(ts), 6, 2)); vis = np.zeros((len(ts), 6))
+    agent = np.zeros((len(ts), 3)); pos = np.zeros((len(ts), nd, 2)); vis = np.zeros((len(ts), nd))
     for si, t in enumerate(ts):
         for fi, tt in enumerate((t - 1, t)):
             st = ep.steps[tt]
@@ -74,7 +75,7 @@ def render_job_g(job):
                 lab[si] = t11c1b.patch_labels_b(depth, ids)
                 clab[si] = center_labels(ids, st.agent, st.positions)
                 agent[si] = st.agent; pos[si] = st.positions
-                vis[si] = [int((ids == 100 + j).sum()) for j in range(6)]
+                vis[si] = [int((ids == 100 + j).sum()) for j in range(nd)]
             for k in kinds:
                 if k == "DEFAULT":
                     out[k][si, fi] = t5.to_uint8(img)
@@ -85,8 +86,8 @@ def render_job_g(job):
     return ep_idx, out, lab, clab, agent, pos, vis
 
 
-def build_g(ns, n, stride, offset, kinds, workers):
-    jobs = [(ns, i, stride, offset, tuple(kinds)) for i in range(n)]
+def build_g(ns, n, stride, offset, kinds, workers, n_disks=6):
+    jobs = [(ns, i, stride, offset, tuple(kinds)) + ((n_disks,) if n_disks != 6 else ()) for i in range(n)]
     with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn")) as ex:
         res = sorted(ex.map(render_job_g, jobs), key=lambda r: r[0])
     frames = {k: np.concatenate([r[1][k] for r in res]) for k in kinds}
@@ -206,7 +207,7 @@ def fit_calib(raw_all, agent, pos, vis):
     pairs = []
     for k, dets in enumerate(raw_all):
         ego, dist = D.ego_of(agent[k], pos[k])
-        ok = [j for j in range(6) if vis[k, j] >= t11c1.MIN_VIS and dist[j] <= 7.5]
+        ok = [j for j in range(vis.shape[1]) if vis[k, j] >= t11c1.MIN_VIS and dist[j] <= 7.5]
         if not ok:
             continue
         for d, _ in dets:
@@ -241,7 +242,7 @@ def evaluate(dets_all, agent, pos, vis):
     rows = []
     for k, dets in enumerate(dets_all):
         ego, dist = D.ego_of(agent[k], pos[k])
-        true_idx = [j for j in range(6) if vis[k, j] >= t11c1.MIN_VIS and dist[j] <= 7]
+        true_idx = [j for j in range(vis.shape[1]) if vis[k, j] >= t11c1.MIN_VIS and dist[j] <= 7]
         keep = [d for d, _ in dets if math.hypot(*d) <= 7.5]
         if not keep or not true_idx:
             continue

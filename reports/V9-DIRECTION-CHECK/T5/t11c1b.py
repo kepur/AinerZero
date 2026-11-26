@@ -54,12 +54,13 @@ def patch_labels_b(depth, ids):
 
 
 def render_det_b(job):
-    ns, ep_idx, stride, offset, kinds = job
-    ep = t5.W4.generate_episode(ns, ep_idx, 6, steps=t5.STEPS)
+    ns, ep_idx, stride, offset, kinds, *rest = job
+    nd = rest[0] if rest else 6                           # 阶段 C1：盘数，缺省 6
+    ep = t5.W4.generate_episode(ns, ep_idx, nd, steps=t5.STEPS)
     ts = list(range(offset, t5.STEPS, stride))
     out = {k: np.zeros((len(ts), 2, 224, 224, 3), np.uint8) for k in kinds}
     lab = np.zeros((len(ts), 14, 14, 5), np.float32)
-    agent = np.zeros((len(ts), 3)); pos = np.zeros((len(ts), 6, 2)); vis = np.zeros((len(ts), 6))
+    agent = np.zeros((len(ts), 3)); pos = np.zeros((len(ts), nd, 2)); vis = np.zeros((len(ts), nd))
     for si, t in enumerate(ts):
         for fi, tt in enumerate((t - 1, t)):
             st = ep.steps[tt]
@@ -67,7 +68,7 @@ def render_det_b(job):
             if fi == 1:
                 lab[si] = patch_labels_b(depth, ids)
                 agent[si] = st.agent; pos[si] = st.positions
-                vis[si] = [int((ids == 100 + j).sum()) for j in range(6)]
+                vis[si] = [int((ids == 100 + j).sum()) for j in range(nd)]
             for k in kinds:
                 if k == "DEFAULT":
                     out[k][si, fi] = t5.to_uint8(img)
@@ -78,8 +79,8 @@ def render_det_b(job):
     return ep_idx, out, lab, agent, pos, vis
 
 
-def build(ns, n, stride, offset, kinds, workers):
-    jobs = [(ns, i, stride, offset, tuple(kinds)) for i in range(n)]
+def build(ns, n, stride, offset, kinds, workers, n_disks=6):
+    jobs = [(ns, i, stride, offset, tuple(kinds)) + ((n_disks,) if n_disks != 6 else ()) for i in range(n)]
     with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn")) as ex:
         res = sorted(ex.map(render_det_b, jobs), key=lambda r: r[0])
     frames = {k: np.concatenate([r[1][k] for r in res]) for k in kinds}

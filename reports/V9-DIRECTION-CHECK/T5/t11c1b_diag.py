@@ -137,7 +137,7 @@ def score(dets_all, agent, pos, vis, pillars, classify=False):
     fn = {"none": 0, "misloc": 0, "merged": 0}
     for k, dets_k in enumerate(dets_all):
         ego, dist = ego_of(agent[k], pos[k])
-        true_idx = [j for j in range(6) if vis[k, j] >= t11c1.MIN_VIS and dist[j] <= 7]
+        true_idx = [j for j in range(vis.shape[1]) if vis[k, j] >= t11c1.MIN_VIS and dist[j] <= 7]
         keep = [d for d in dets_k if math.hypot(*d[0]) <= 7.5]
         dets = [d[0] for d in keep]
         n_det += len(dets)
@@ -168,7 +168,7 @@ def score(dets_all, agent, pos, vis, pillars, classify=False):
             continue
         pego, _ = ego_of(agent[k], [(p[0], p[1]) for p in pillars[k]])
         prad = [p[2] for p in pillars[k]]
-        seen = [j for j in range(6) if vis[k, j] > 0]
+        seen = [j for j in range(vis.shape[1]) if vis[k, j] > 0]
         for i, d in enumerate(dets):
             if i in det_of:
                 continue
