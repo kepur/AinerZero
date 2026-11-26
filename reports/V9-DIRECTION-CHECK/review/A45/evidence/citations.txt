@@ -1,0 +1,191 @@
+===== grep -n "不 import\|default_rng\|judge_b2\|t11e2" reports/V9-DIRECTION-CHECK/review/A45/a45_recompute.py =====
+4:只读 results.json / verdict.json / 日志与账本。不 import judge_b2、judge_b、
+5:boundary_check、r*_read、t11e2。不生成回合。
+9:  prereg：每个统计量新开 numpy.random.default_rng(0)，4000 次，np.percentile 2.5/97.5。
+11:from __future__ import annotations
+13:import hashlib
+14:import json
+15:import math
+16:import random
+17:import re
+18:import subprocess
+19:from fractions import Fraction
+20:from pathlib import Path
+22:import numpy as np
+99:    rng = np.random.default_rng(0)
+202:    print("PREREG_RNG numpy.random.default_rng 0 per_statistic", N_BOOT)
+640:        "ran_t11e2": False,
+641:        "imported_judge_b2": False,
+
+===== sed -n "33,51p" reports/V9-DIRECTION-CHECK/B-I2R2/PREREG.md =====
+**判定方法：**
+- 每条门都看三个种子、全部 final 回合上的成功率；
+- **区间：** 按回合整簇重抽样的 95% 百分位区间，4000 次，每个统计量各用一个随机种子 0 的新发生器。簇是回合：三个种子跑的是同一批回合，彼此不独立；
+- **配对胜负：** 同一种子、同一回合上，A 成功而 B 不成功算 A 胜。只报告；
+- **点估计按成功数算（r2）：**
+  - 差 = 成功数之差 ÷ 总格数（300 × 3）；比 = 成功数之比。
+  - 为什么：恰好等于门槛（如差 45/900 = 0.05）时按「≥」判过。原来的 mean(a) − mean(b) 在两边都有失败时，约一半这类情况落到 0.05 下面一档，是复核 A43 备注 1；`boundary_check.py` 枚举核对过。
+  - 区间照旧按均值之差重抽样，只和 0 比；
+- 实现：`reports/V9-DIRECTION-CHECK/B-I2R2/judge_b2.py`。
+
+记 M = full_gc_bc_at30_lk180_w15（主臂），D = full_bc_at30_lk180_w15（T11d-2 的检测，规划与相机同 M）。
+
+| 编号 | 主张 | 门 |
+|---|---|---|
+| G1 | 去掉真值依赖后，合跑仍接近结构化参照 | M / struct90m ≥ 0.85 |
+| G2 | 换外观不掉 | M_shift / M ≥ 0.95 |
+| G3 | 盘心回归加投票聚类的检测，胜过 T11d-2 的检测（同一套规划与相机） | M − D ≥ 0.05，且区间下界 > 0 |
+| G4 | 近处速度更准（同一套规划与相机） | 3 米内速度误差（各种子中位数的平均）：M / D ≤ 0.75 |
+| G5 | 被挡检测加限速主动去看，比阶段 B 的主臂强 | M − full_gc ≥ 0.05，且区间下界 > 0 |
+
+===== sed -n "157p" reports/V9-DIRECTION-CHECK/B-I2R2/PREREG.md =====
+7. **非作者独立复算：** final 跑完放一张复算卡。复算者从 `results.json` 用自己写的按回合重抽样脚本重算每条门，不只是重跑 `judge_b2.py`。
+
+===== sed -n "1,36p" reports/V9-DIRECTION-CHECK/B-I2R2/RESULT.md =====
+# 阶段 B 重做（B-I2R2）final 结果：五条门都过
+
+**状态：** final 已跑完、判定已出，下一步是非作者独立复算（卡 ainerzero.V9.A45）。复算验收前，这里的结论是作者的判读。
+
+## 运行记录
+- **预登记：** [PREREG.md](PREREG.md) r2，2026-11-25 冻结（提交 2cbd0389，代码清单 1d34e259…，55 个文件）。
+- **第一次运行中止：** 22:39Z 合盖休眠，超过 18000 秒上限后被停止，不判。见 [final-aborted-1/ABORT.md](final-aborted-1/ABORT.md)。
+- **用户批准重跑：** 2026-11-26，用户在会话中回复「批准原样重跑」，按同一冻结记录重跑。
+- **重跑：**
+  - 2026-11-26T07:51:47Z 开始，10:54:59Z 结束，用时 10992 秒，上限 18000 秒；
+  - t11e2 退出码 0，`run_b2.sh` 退出码 0；
+  - **冻结核对：** 开跑前、t11e2 进程内、跑完后三处都一致，见 `ledger.txt` 与 `final/log.txt` 第 1 行；
+  - **盖子：** `final-lid.txt` 每分钟一条，共 184 条，都是盖子开着、接电。
+- **自检：**
+  - oracle 成功率 1.00；
+  - 种子 0 抄写的 full 循环在 T11d-2 前 20 回合上逐回合相同；
+  - 三个种子 0、1、2，每臂各 300 个回合；`args` 与守卫固定的读出目录、训练规模一致；
+  - **与第一次运行的对照：** 种子 0 九个臂的逐回合结局与中止的那次完全相同；种子 1 前七个臂的日志读数也逐字相同。这说明重跑没有改变任何东西，冻结的代码是确定性的。
+- **文件 SHA-256：**
+  - `final/results.json` 453870efbcef88f60736f526755f500ffcf6d3277d74c1910e4d0c2e4ce4ee24
+  - `final/verdict.json` fb8c1647d186967f93c990f1f7c620e371bfa8866df837a42425858f2a17cb45
+  - `final/log.txt` aed82233aa4714f68c6964c24a8390b71e1485fa2f9e0e5f3a6cf02950565774
+  - `final/judge.txt` b1fb47bc1c2c9eb3e414502fa7623097417d2480d7c6a4b8201392e734ee4592
+  - `final-lid.txt` 9c308ed50a1454c928f0ea0aae124875daa9dee5cb244ed309ea0ea147a93c20
+
+## 五条门
+
+M = full_gc_bc_at30_lk180_w15（主臂），D = full_bc_at30_lk180_w15。回合 `dirchk-b2-final` 300 个 × 3 个种子 = 900 格。区间为按回合整簇重抽样的 95% 区间，4000 次。
+
+| 门 | 主张 | 读数 | 门槛 | 结论 |
+|---|---|---|---|---|
+| G1 | 去掉真值依赖后仍接近结构化参照 | M / struct90m = 832 / 778 = 1.069 [1.035, 1.107] | ≥ 0.85 | **过** |
+| G2 | 换外观不掉 | M_shift / M = 821 / 832 = 0.987 [0.966, 1.009] | ≥ 0.95 | **过** |
+| G3 | 同一套规划与相机下，新检测胜过 T11d-2 的检测 | M − D = (832 − 761) / 900 = +0.079 [+0.051, +0.109]，配对 111 比 40 | ≥ 0.05 且下界 > 0 | **过** |
+| G4 | 同一套规划与相机下，近处速度更准 | 速度误差 M / D = 0.155 / 0.314 = 0.495 | ≤ 0.75 | **过** |
+| G5 | 被挡检测加限速主动去看，比阶段 B 的主臂强 | M − full_gc = (832 − 740) / 900 = +0.102 [+0.077, +0.129]，配对 119 比 27 | ≥ 0.05 且下界 > 0 | **过** |
+
+===== sed -n "52,94p" reports/V9-DIRECTION-CHECK/B-I2R2/RESULT.md =====
+## 只报告的各项（不设门）
+- **原 G3 的字面：** M − full = +0.144 [+0.111, +0.179]，配对 164 比 34，撞上 −0.130。
+- **阶段 B 的 G3 在新回合上：** full_gc − full = +0.042 [+0.009, +0.076]。阶段 B 自己的 final 是 +0.040，两者相近。
+- **修复用在 T11d-2 的检测上：** D − full = +0.066 [+0.034, +0.096]。
+- **学到的动力学对手写规则（短板 K1）：** M − M_prior = +0.003 [−0.016, +0.022]，配对 38 比 35，**分不出**。学到的动力学在成功率上仍没显出价值。
+- **离参照：**
+  - struct90m − M = −0.060 [−0.089, −0.031]，主臂比原样的结构化参照高；
+  - struct90m_lk180_w15 − M = +0.013 [−0.010, +0.038]，与参照加同一档去看**分不出**；
+  - struct90m_lk180_w15 − struct90m = +0.073 [+0.050, +0.098]，去看对结构化参照也有用。
+- **比值：** M / oracle 0.924；struct90m / oracle 0.864；M / struct90m_lk180_w15 0.986。
+- **转头：**
+  - 转头步占比：D 0.197、M 0.197、M_shift 0.203、M_prior 0.195、struct90m_lk180_w15 0.153；
+  - 相机没转到想看朝向的步占比：0.246、0.246、0.253、0.241、0.180。
+- **状态与检测的逐臂统计：** 位姿误差、检测 3 米内中位与 p90、相邻帧跳动、被挡检测的统计，见 `final/log.txt`。
+
+## dev 与 final
+
+dev 不算证据，门在 dev 之前定，之后没改。
+
+| 项 | dev（100 个回合） | final（300 个回合） |
+|---|---|---|
+| G1 | 1.023 | 1.069 |
+| G2 | 1.037 | 0.987 |
+| G3 | +0.043 [+0.000, +0.090]，按门槛读不过 | +0.079 [+0.051, +0.109] |
+| G4 | 0.486 | 0.495 |
+| G5 | +0.080 [+0.030, +0.130] | +0.102 [+0.077, +0.129] |
+| M − M_prior | −0.017 [−0.050, +0.017] | +0.003 [−0.016, +0.022] |
+| struct90m_lk180_w15 − M | +0.057 [+0.017, +0.100] | +0.013 [−0.010, +0.038] |
+
+- **G3：** dev 的读数在门槛下面，final 的点估计和下界都在门槛上面。两次差 0.036。final 的读数落在 dev 的区间里，dev 的读数略低于 final 区间的下界。dev 的区间半宽约 0.045，final 约 0.029，折成两次之差的标准误约 0.027，差约 1.3 个标准误，在样本量能解释的范围内。dev 与 final 用的是不同的回合，代码相同，所以不能说成修复后变好。
+- **与参照加去看的差：** dev 上显著，final 上分不出。
+
+## 怎么读
+- 按预登记 §1 的写法：**集成 I2 加被挡检测与限速主动去看，在这个小世界里得到确认性支持。**
+- **不说：**
+  - 架构被证明正确；
+  - 相机转速现实。身体每步仍可任意转，只有脖子限速 15°/步，转头的代价（如画面模糊）没测。
+- **范围：** S4 圆盘场地，10×10，3 根柱，6 个运动的盘，90° 视野的合成相机。
+- **仍保留的真值依赖（§3）：** 朝向已知、起点即地图原点、场地大小已知、结构化柱子观测，以及来自模拟器的训练标签。
+- **已知短板：**
+  - K1：学到的动力学在成功率上与手写规则分不出；
+  - 离 oracle 还差 0.076。
+- **按规矩 5：** 五条门都过，阶段 B 的门槛满足，可以进阶段 C。是否进、C1–C4 的先后，按放大计划 §6 待用户定。计划建议先做 C1，它直接回答 K1。复算 A45 验收后才算定论。
+
+===== sed -n "1,20p" reports/V9-DIRECTION-CHECK/B-I2R2/final/judge.txt =====
+G1_ratio_struct: +1.069 [+1.035, +1.107] 门 0.85 → 过
+G2_ratio_shift: +0.987 [+0.966, +1.009] 门 0.95 → 过
+G3_detection_same_planner: +0.079 [+0.051, +0.109] 配对 111 比 40 门 0.05 → 过
+G4_vel_ratio_same_planner: +0.495 门 0.75 → 过
+G5_repairs: +0.102 [+0.077, +0.129] 配对 119 比 27 门 0.05 → 过
+[只报告] main_minus_full: +0.144 [+0.111, +0.179] 配对 164 比 34，撞上 -0.130，超时 -0.014
+[只报告] gc_minus_full: +0.042 [+0.009, +0.076] 配对 120 比 82，撞上 -0.041，超时 -0.001
+[只报告] det_minus_full: +0.066 [+0.034, +0.096] 配对 119 比 60，撞上 -0.050，超时 -0.016
+[只报告] learned_minus_prior: +0.003 [-0.016, +0.022] 配对 38 比 35，撞上 -0.003，超时 +0.000
+[只报告] struct_minus_main: -0.060 [-0.089, -0.031] 配对 38 比 92，撞上 +0.062，超时 -0.002
+[只报告] structw_minus_main: +0.013 [-0.010, +0.038] 配对 49 比 37，撞上 -0.011，超时 -0.002
+[只报告] structw_minus_struct: +0.073 [+0.050, +0.098] 配对 73 比 7，撞上 -0.073，超时 +0.000
+[只报告] main_over_oracle: 0.9244444444444444
+[只报告] struct_over_oracle: 0.8644444444444445
+[只报告] main_over_structw: 0.985781990521327
+[只报告] look_frac: {'full_bc_at30_lk180_w15': 0.19729651879753538, 'full_gc_bc_at30_lk180_w15': 0.19711819342663717, 'full_gc_bc_at30_lk180_w15_shift': 0.20344692774951215, 'full_gc_bc_at30_lk180_w15_prior': 0.1952651018065226, 'struct90m_lk180_w15': 0.15279622847952976}
+[只报告] lag_frac: {'full_bc_at30_lk180_w15': 0.24586347671941733, 'full_gc_bc_at30_lk180_w15': 0.24638922129553834, 'full_gc_bc_at30_lk180_w15_shift': 0.2532223388412334, 'full_gc_bc_at30_lk180_w15_prior': 0.24099813646393997, 'struct90m_lk180_w15': 0.17968497347508042}
+成功率 {'oracle': 1.0, 'struct90m': 0.864, 'struct90m_lk180_w15': 0.938, 'full': 0.78, 'full_gc': 0.822, 'full_bc_at30_lk180_w15': 0.846, 'full_gc_bc_at30_lk180_w15': 0.924, 'full_gc_bc_at30_lk180_w15_shift': 0.912, 'full_gc_bc_at30_lk180_w15_prior': 0.921}
+复现（种子 0 抄写的 full 循环） [True, None, None]
+→ 五条都过
+
+===== grep -n "Clamshell\|18144\|不判\|5314" reports/V9-DIRECTION-CHECK/B-I2R2/final-aborted-1/ABORT.md =====
+1:# 阶段 B 重做（B-I2R2）final 第一次运行：合盖休眠，超时停止，不判
+7:  - 主臂这一格进行中，22:39:41Z 机器合盖休眠，`pmset` 日志记作「Entering Sleep state due to 'Clamshell Sleep'」，见 `pmset_sleep.txt`。
+8:  - 此后机器只在维护性暗唤醒里断续运行。主臂这一格用了 5314 秒，正常约 445 秒。
+10:- **停止：** 2026-11-26T01:57:12Z，总用时 18144 秒，超过上限 18000 秒，`run_b2.sh` 把进程连子进程一起停掉，t11e2 退出码 143、`run_b2.sh` 退出码 4。
+18:- **不判：** 这次运行不判任何门。种子 0 与种子 1 部分臂的结果不算证据，本记录也不引用这些数字，以免是否重跑受结果影响。
+32:  - 另开一个只读的监视，每分钟把盖子状态（`AppleClamshellState`）记到 `../final-lid.txt`；
+35:  - 第一次已用 18144 秒；
+41:- **开跑前核对（07:51Z）：** 盖子开着（`AppleClamshellState` = No），接电，「预览」没在运行，低功耗模式关，冻结核对一致。用户没有设 `disablesleep`。
+
+===== sed -n "1,5p" reports/V9-DIRECTION-CHECK/B-I2R2/ledger.txt =====
+2026-11-25T20:54:48Z 开始 final：主臂 full_gc_bc_at30_lk180_w15，臂 oracle,struct90m,struct90m_lk180_w15,full,full_gc,full_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15_shift,full_gc_bc_at30_lk180_w15_prior，上限 18000s
+2026-11-26T01:57:12Z final exit=143 用时 18144s（超过上限，已停止）
+2026-11-26T07:51:47Z 开始 final：主臂 full_gc_bc_at30_lk180_w15，臂 oracle,struct90m,struct90m_lk180_w15,full,full_gc,full_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15,full_gc_bc_at30_lk180_w15_shift,full_gc_bc_at30_lk180_w15_prior，上限 18000s
+2026-11-26T10:54:59Z final exit=0 用时 10992s
+冻结一致
+
+===== grep -n "Clamshell Sleep" reports/V9-DIRECTION-CHECK/B-I2R2/final-aborted-1/pmset_sleep.txt =====
+4:2026-11-25 22:39:41 +0000 Sleep               	Entering Sleep state due to 'Clamshell Sleep':TCPKeepAlive=active Using AC (Charge:100%) 754 secs  
+
+===== grep -n "\[done\]" reports/V9-DIRECTION-CHECK/B-I2R2/final/log.txt =====
+36:[done] 10990s
+
+===== grep -n "\[s1 full_gc_bc_at30_lk180_w15\]" reports/V9-DIRECTION-CHECK/B-I2R2/final/log.txt reports/V9-DIRECTION-CHECK/B-I2R2/final-aborted-1/final/log.txt =====
+reports/V9-DIRECTION-CHECK/B-I2R2/final/log.txt:21:[s1 full_gc_bc_at30_lk180_w15] 成功 0.89 撞上 0.11 超时 0.00 | 近处速度误差 0.193 | 单帧定位误差 3 米内 0.032、5 米内 0.052（转过的帧占 0.55；0.0-1.5 米 同朝向 0.018181308779190247 转过 0.02166374544946966，1.5-3.0 米 同朝向 0.03880533653117537 转过 0.04163848126255699，3.0-5.0 米 同朝向 0.09693383306347016 转过 0.1126148301314646） | 3 米内 p90 0.107、>0.2 占 0.040；相邻帧跳动/DT 中位 0.354 p90 1.082，误差相邻帧相关 0.27 | 被挡：有被挡的回合 0.16，每回合按结局 success 0.86，collision 0.66；目标附近误差 > 0.15 占 0.132，其中被挡后 10 步内 0.06（全体 0.03），回合里没被挡过 0.76（全体 0.85） | 每回合走动 53.1 步，每步被挡 0.0157 | 被挡检测：检验 12493 次，真被挡 243/251 次被检验，其中 p0 > 0.5 占 0.7983539094650206（p0 均值 0.7549382306523437）；走了的步 p0 > 0.5 有 30 次（p0 合计 106.61） (453.4s)
+reports/V9-DIRECTION-CHECK/B-I2R2/final-aborted-1/final/log.txt:21:[s1 full_gc_bc_at30_lk180_w15] 成功 0.89 撞上 0.11 超时 0.00 | 近处速度误差 0.193 | 单帧定位误差 3 米内 0.032、5 米内 0.052（转过的帧占 0.55；0.0-1.5 米 同朝向 0.018181308779190247 转过 0.02166374544946966，1.5-3.0 米 同朝向 0.03880533653117537 转过 0.04163848126255699，3.0-5.0 米 同朝向 0.09693383306347016 转过 0.1126148301314646） | 3 米内 p90 0.107、>0.2 占 0.040；相邻帧跳动/DT 中位 0.354 p90 1.082，误差相邻帧相关 0.27 | 被挡：有被挡的回合 0.16，每回合按结局 success 0.86，collision 0.66；目标附近误差 > 0.15 占 0.132，其中被挡后 10 步内 0.06（全体 0.03），回合里没被挡过 0.76（全体 0.85） | 每回合走动 53.1 步，每步被挡 0.0157 | 被挡检测：检验 12493 次，真被挡 243/251 次被检验，其中 p0 > 0.5 占 0.7983539094650206（p0 均值 0.7549382306523437）；走了的步 p0 > 0.5 有 30 次（p0 合计 106.61） (5314.4s)
+
+===== sed -n "1,3p;182,184p" reports/V9-DIRECTION-CHECK/B-I2R2/final-lid.txt =====
+2026-11-26T07:51:47Z lid=No 'AC Power'
+2026-11-26T07:52:47Z lid=No 'AC Power'
+2026-11-26T07:53:47Z lid=No 'AC Power'
+2026-11-26T10:52:53Z lid=No 'AC Power'
+2026-11-26T10:53:54Z lid=No 'AC Power'
+2026-11-26T10:54:54Z lid=No 'AC Power'
+
+===== grep -n "combined_sha256" reports/V9-DIRECTION-CHECK/B-I2R2/FREEZE.json =====
+64:  "combined_sha256": "1d34e259b677db37c09ce11f323a4394a8d16d6abb253a0c77b31988c038c61e"
+
+===== git diff 2cbd0389 8c77ac3a -- FREEZE.json PREREG.md run_b2.sh =====
+(end of git diff; empty means identical)
+
+===== test ! -e verdict under aborted =====
+(no path above means no verdict.json)
