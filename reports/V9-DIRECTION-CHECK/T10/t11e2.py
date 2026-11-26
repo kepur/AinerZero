@@ -1353,8 +1353,8 @@ def main() -> int:
             raise RuntimeError("阶段 C1 只跑板上写的臂：" + ",".join(C1_ARMS))
         if args.subset or args.feat or args.audit or args.trace_arms or args.diagnostic_allow_unpassed_readout:
             raise RuntimeError("阶段 C1 不允许 --subset、--feat、--audit、--trace-arms、诊断开关")
-        if (args.gdir, args.gcdir, args.vdir, args.v4dir, args.pdir) != ("t11g-b", "t11g3", "t11e1b", None, None):
-            raise RuntimeError("阶段 C1 的读出目录同阶段 B 重做：--gdir t11g-b、--gcdir t11g3、--vdir t11e1b")
+        if (args.gdir, args.gcdir, args.vdir, args.v4dir, args.pdir) != ("t11g-c1", "t11g-c1-confirm", "t11e1b", None, None):
+            raise RuntimeError("阶段 C1 用 C1-a 修好的检测器：--gdir t11g-c1、--gcdir t11g-c1-confirm、--vdir t11e1b（BOARD「阶段 C1-a 结果」）")
         if (args.samples, args.steps, args.n_train_self, args.n_cal) != (20000, 1500, 400, t5.N_EVAL):
             raise RuntimeError(f"阶段 C1 的训练与校准规模同阶段 B 重做：--samples 20000 --steps 1500 --n-train-self 400 --n-cal {t5.N_EVAL}")
         args.skip_repro = True                             # 动力学在 12 个盘的世界上训练，T11d-2 的复现不适用；6 个盘的一致性另行核对
