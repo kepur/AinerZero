@@ -86,6 +86,8 @@ C1_ARMS = ("oracle", "struct90m_lk180_w15", B2_MAIN, B2_MAIN + "_prior", B2_MAIN
 # 阶段 C1-c（BOARD「阶段 C1-c 细化」，诊断）：12 个盘时 M 离结构化参照的差距在哪。新命名空间，训练世界与校准集同 C1-b。
 C1_DIAG_NS, C1_DIAG_SEED0 = "dirchk-c1-diag", 20261137
 C1D_ARMS = ("struct90m_lk180_w15", B2_MAIN, B2_MAIN + "_gp", B2_MAIN + "_tt", "full_detstruct_bc_at30_lk180_w15")
+C1D2_ARMS = (B2_MAIN + "_gp_tv", B2_MAIN + "_gp_ty", B2_MAIN + "_gp_tf")   # 阶段 C1-d 第 1 步：拆跟踪状态这一份
+TY_AGE = 10                                            # C1-d：_ty 只换出生不到 11 步（0–10 步）的跟踪
 C1_MODES = ("c1-explore", "c1-diag")
 
 
@@ -739,6 +741,12 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     tt = "_tt" in arm                                     # 修复 R5-b 诊断：理想的跟踪状态
     if (gp or tt) and vel:
         raise ValueError("_gp、_tt 不与速度读出同用")
+    tv = "_tv" in arm                                     # 阶段 C1-d 诊断：配上的跟踪换成真速度，位置仍用估计
+    ty = "_ty" in arm                                     # 阶段 C1-d 诊断：只把出生不到 TY_AGE + 1 步的配上跟踪换成真位置与真速度
+    tf = "_tf" in arm                                     # 阶段 C1-d 诊断：理想的坐标一致，每步把全部跟踪平移估计位姿误差的变化
+    if (tv or ty or tf) and not (gp and not tt and tv + ty + tf == 1):
+        raise ValueError("_tv、_ty、_tf 只接在 _gp 上，彼此不同用，不与 _tt 同用")
+    e_prev = None                                         # C1-d：上一次跟踪器更新时的估计位姿误差
     mpm = re.search(r"_pm(\d+)", arm)                     # 修复 R6：按成员分布规划，p* = n / 100
     pstar = int(mpm.group(1)) / 100 if mpm else None
     if pstar is not None and not (0 < pstar < 1 and at_k is not None and not (gp or tt or vel)):
@@ -1033,6 +1041,11 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                     z = sharpen(z, truth - a_true + a_est, pmode, rng)
             log_det_err(rec, z, truth, a_true, a_est, 0.0 if last_h is None else abs(E.wrap(heading - last_h)), t)
             last_h = heading
+            if tf:                                        # C1-d：跟踪与这一步的检测对齐到同一个估计坐标系（真值，只作诊断）
+                e_now = a_est - a_true
+                if e_prev is not None and tracker.P.shape[1]:
+                    tracker.P = tracker.P + (e_now - e_prev)
+                e_prev = e_now
             tracker.step(z, a_est, heading)
         prev_near = record(tracker, rec, t, ep, a_true, a_est, cf_models)
         pred = tracker.predict(t10.H)
@@ -1046,10 +1059,20 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             else:
                 ks_ = tracker.confirmed()
                 mt_ = match_tracks(tracker.P[:, ks_].mean(0) if ks_ else np.zeros((0, 2)), tm_)
-            if tt:
+            if tt or tv or ty:
                 js_ = [j for _, j in mt_]
                 if js_:
                     p_, v_ = tm_[js_][None], np.asarray(ep.steps[t].velocities, float)[js_][None]
+                    if tv or ty:                          # C1-d：估计的位置（_tv）或年长跟踪的估计状态（_ty）
+                        ksc_ = tracker.confirmed()
+                        kk_ = [ksc_[k] for k, _ in mt_]
+                        pe_, ve_ = tracker.P[:, kk_].mean(0), tracker.V[:, kk_].mean(0)
+                        if tv:
+                            p_ = pe_[None].copy()
+                        else:
+                            old_ = np.array([tracker.t - 1 - tracker.born[k] > TY_AGE for k in kk_])
+                            p_, v_ = p_.copy(), v_.copy()
+                            p_[0, old_], v_[0, old_] = pe_[old_], ve_[old_]
                     out_ = []
                     for _ in range(t10.H):
                         p_, v_ = tracker.model(p_, v_, tracker.pillars)[:2]
@@ -1357,7 +1380,7 @@ def main() -> int:
     if (args.n_disks != 6) != c1 or (c1 and args.n_disks not in C1_DISKS):   # 守卫在生成回合之前
         raise RuntimeError(f"盘数不是 6 只许 {'、'.join(C1_MODES)}，盘数只许 {C1_DISKS}")
     if c1:
-        c1_arms = C1D_ARMS if args.episodes_from == "c1-diag" else C1_ARMS
+        c1_arms = C1D_ARMS + C1D2_ARMS if args.episodes_from == "c1-diag" else C1_ARMS
         if len(set(arms)) != len(arms) or set(arms) - set(c1_arms):
             raise RuntimeError(f"{args.episodes_from} 只跑板上写的臂：" + ",".join(c1_arms))
         if args.subset or args.feat or args.trace_arms or args.diagnostic_allow_unpassed_readout:
