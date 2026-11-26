@@ -83,6 +83,10 @@ C1_EXPLORE_NS, C1_TRAIN_NS, C1_CAL_NS = "dirchk-c1-explore", "dirchk-c1-train", 
 C1_SEED0 = 20261136
 C1_DISKS = (10, 12)
 C1_ARMS = ("oracle", "struct90m_lk180_w15", B2_MAIN, B2_MAIN + "_prior", B2_MAIN + "_phys")
+# 阶段 C1-c（BOARD「阶段 C1-c 细化」，诊断）：12 个盘时 M 离结构化参照的差距在哪。新命名空间，训练世界与校准集同 C1-b。
+C1_DIAG_NS, C1_DIAG_SEED0 = "dirchk-c1-diag", 20261137
+C1D_ARMS = ("struct90m_lk180_w15", B2_MAIN, B2_MAIN + "_gp", B2_MAIN + "_tt", "full_detstruct_bc_at30_lk180_w15")
+C1_MODES = ("c1-explore", "c1-diag")
 
 
 def c1_ns(base, n_disks):
@@ -741,8 +745,10 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
         raise ValueError("_pm 的 p* 要在 (0, 1) 内，只接在 _at 臂上，不与 _gp、_tt、速度读出同用")
     mlk = re.search(r"_lk(\d+)", arm)                     # 修复 R7：主动去看，相机最多偏离走的方向 L 度
     lk = math.radians(int(mlk.group(1))) if mlk else None
-    if lk is not None and not (int(mlk.group(1)) <= 180 and at_k is not None and pstar is None and not (gp or tt or vel)):
-        raise ValueError("_lk 的 L 要在 [0, 180] 内，只接在 _at 臂上，不与 _pm、_gp、_tt、速度读出同用")
+    if lk is not None and not (int(mlk.group(1)) <= 180 and at_k is not None and pstar is None and not vel):   # 阶段 C1-c：放开 _gp、_tt
+        raise ValueError("_lk 的 L 要在 [0, 180] 内，只接在 _at 臂上，不与 _pm、速度读出同用")
+    if lk is not None and (gp or tt) and wl is None:
+        raise ValueError("_gp、_tt 与 _lk 同用时要带 _w（阶段 C1-c 只诊断限速的主臂）")
     rec["n_look"] = 0
     mw = re.search(r"_w(\d+)", arm)                       # 修复 R7-b：脖子每步最多转 w 度（只接在 _lk 上）
     wl = math.radians(int(mw.group(1))) if mw else None
@@ -1148,6 +1154,7 @@ def summarize(res, sec):
     v = {"success": outc.count("success") / len(outc), "collision": outc.count("collision") / len(outc),
          "timeout": outc.count("timeout") / len(outc), "near_vel_err_median": med([x[1] for x in trk]),
          "cover3": len(trk) / max(sum(r[1]["near"] for r in res), 1), "by_age": {}, "outcomes": outc, "sec": round(sec, 1)}
+    v["coll_hit_tracked"] = [bool(r[2]) if r[0] == "collision" else None for r in res]   # 阶段 C1-c：撞上的盘前一步有没有被跟踪（只记录）
     groups = {}
     for x in trk:
         groups.setdefault(bin_label(x[0]), []).append(x[1])
@@ -1298,14 +1305,14 @@ def main() -> int:
     ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
     ap.add_argument("--freeze", type=Path, default=None, help="阶段 B final：冻结记录，核对不一致就不跑")
     ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2", "r3", "r4", "r5",
-                                                     "b2-dev", "b2-final", "c1-explore"), default="t11e",
+                                                     "b2-dev", "b2-final", "c1-explore", "c1-diag"), default="t11e",
                     help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
     ap.add_argument("--subset", type=Path, default=None,
                     help="修复 R5：只跑这些回合，JSON {种子: [回合号]}；每回合的随机数仍按原回合号取，结局可与整段逐回合比")
     ap.add_argument("--trace-arms", default="", help="修复 R5：这些臂逐步记录，写进 traces.json（只记录，不改行为）")
     ap.add_argument("--audit", action="store_true", help="修复 R5-b：每步核对规划看见的盘与真盘（只记录，不改行为）")
     ap.add_argument("--feat", action="store_true", help="修复 R5-c：含 --audit，另把每条已确认跟踪的特征写进 feats.npz（只记录，不改行为）")
-    ap.add_argument("--n-disks", type=int, default=6, help="阶段 C1：盘数；不是 6 时只许 --episodes-from c1-explore")
+    ap.add_argument("--n-disks", type=int, default=6, help="阶段 C1：盘数；不是 6 时只许 --episodes-from c1-explore、c1-diag")
     ap.add_argument("--diagnostic-allow-unpassed-readout", action="store_true",
                     help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
     args = ap.parse_args()
@@ -1327,7 +1334,7 @@ def main() -> int:
     t0 = time.time()
     safe0 = t10.SAFE
     arms = args.arms.split(",")
-    if any(diag_base(a) in PMODE for a in arms) and args.episodes_from not in ("t11d2", "r1", "r3"):   # r3：R4 确认段已用过，修复 R5 诊断
+    if any(diag_base(a) in PMODE for a in arms) and args.episodes_from not in ("t11d2", "r1", "r3", "c1-diag"):   # r3：R4 确认段已用过，修复 R5 诊断；c1-diag：阶段 C1-c
         raise RuntimeError("定位上限臂只在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
     if args.diagnostic_allow_unpassed_readout and args.episodes_from != "t11d2":
         raise RuntimeError("读出没过判据时只能在 T11d-2 的回合上做诊断，新回合留给 T11e-2")
@@ -1344,15 +1351,19 @@ def main() -> int:
              "r5": lambda i: setup_episode(i, R5_NS, 20261133),
              "b2-dev": lambda i: setup_episode(i, B2_DEV_NS, 20261134),
              "b2-final": lambda i: setup_episode(i, B2_FINAL_NS, 20261135),
-             "c1-explore": lambda i: setup_episode(i, c1_ns(C1_EXPLORE_NS, args.n_disks), C1_SEED0, args.n_disks)}[args.episodes_from]
-    c1 = args.episodes_from == "c1-explore"
+             "c1-explore": lambda i: setup_episode(i, c1_ns(C1_EXPLORE_NS, args.n_disks), C1_SEED0, args.n_disks),
+             "c1-diag": lambda i: setup_episode(i, c1_ns(C1_DIAG_NS, args.n_disks), C1_DIAG_SEED0, args.n_disks)}[args.episodes_from]
+    c1 = args.episodes_from in C1_MODES
     if (args.n_disks != 6) != c1 or (c1 and args.n_disks not in C1_DISKS):   # 守卫在生成回合之前
-        raise RuntimeError(f"盘数不是 6 只许 c1-explore，c1-explore 的盘数只许 {C1_DISKS}")
+        raise RuntimeError(f"盘数不是 6 只许 {'、'.join(C1_MODES)}，盘数只许 {C1_DISKS}")
     if c1:
-        if len(set(arms)) != len(arms) or set(arms) - set(C1_ARMS):
-            raise RuntimeError("阶段 C1 只跑板上写的臂：" + ",".join(C1_ARMS))
-        if args.subset or args.feat or args.audit or args.trace_arms or args.diagnostic_allow_unpassed_readout:
-            raise RuntimeError("阶段 C1 不允许 --subset、--feat、--audit、--trace-arms、诊断开关")
+        c1_arms = C1D_ARMS if args.episodes_from == "c1-diag" else C1_ARMS
+        if len(set(arms)) != len(arms) or set(arms) - set(c1_arms):
+            raise RuntimeError(f"{args.episodes_from} 只跑板上写的臂：" + ",".join(c1_arms))
+        if args.subset or args.feat or args.trace_arms or args.diagnostic_allow_unpassed_readout:
+            raise RuntimeError("阶段 C1 不允许 --subset、--feat、--trace-arms、诊断开关")
+        if args.audit and args.episodes_from != "c1-diag":
+            raise RuntimeError("阶段 C1 只在 c1-diag 上允许 --audit")
         if (args.gdir, args.gcdir, args.vdir, args.v4dir, args.pdir) != ("t11g-c1", "t11g-c1-confirm", "t11e1b", None, None):
             raise RuntimeError("阶段 C1 用 C1-a 修好的检测器：--gdir t11g-c1、--gcdir t11g-c1-confirm、--vdir t11e1b（BOARD「阶段 C1-a 结果」）")
         if (args.samples, args.steps, args.n_train_self, args.n_cal) != (20000, 1500, 400, t5.N_EVAL):
@@ -1431,7 +1442,8 @@ def main() -> int:
         A3.PIL_THR, A3.PCL_R, A3.PCL_MIN, A3.FALLBACK = dec["thr"], dec["cluster_r"], dec["cluster_min"], dec["fallback"]
     ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS, "a3c": A3C_NS, "b-dev": B_DEV_NS,
           "b-final": B_FINAL_NS, "r1": R1_NS, "r2": R2_NS, "r3": R3_NS, "r4": R4_NS, "r5": R5_NS,
-          "b2-dev": B2_DEV_NS, "b2-final": B2_FINAL_NS, "c1-explore": c1_ns(C1_EXPLORE_NS, args.n_disks)}[args.episodes_from]
+          "b2-dev": B2_DEV_NS, "b2-final": B2_FINAL_NS, "c1-explore": c1_ns(C1_EXPLORE_NS, args.n_disks),
+          "c1-diag": c1_ns(C1_DIAG_NS, args.n_disks)}[args.episodes_from]
     log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
     t11d2_ref = {r["seed"]: r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"]}
