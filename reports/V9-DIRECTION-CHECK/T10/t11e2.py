@@ -18,6 +18,7 @@ T11g-2（--gdir，带 _g 的臂）：检测换成盘心回归（T5/t11g），连
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import fcntl
 import hashlib
 import json
@@ -88,7 +89,15 @@ C1_DIAG_NS, C1_DIAG_SEED0 = "dirchk-c1-diag", 20261137
 C1D_ARMS = ("struct90m_lk180_w15", B2_MAIN, B2_MAIN + "_gp", B2_MAIN + "_tt", "full_detstruct_bc_at30_lk180_w15")
 C1D2_ARMS = (B2_MAIN + "_gp_tv", B2_MAIN + "_gp_ty", B2_MAIN + "_gp_tf")   # 阶段 C1-d 第 1 步：拆跟踪状态这一份
 TY_AGE = 10                                            # C1-d：_ty 只换出生不到 11 步（0–10 步）的跟踪
-C1_MODES = ("c1-explore", "c1-diag")
+# 阶段 C1-d 第 2 步（BOARD「阶段 C1-d 第 2 步细化」）：修法候选 M_fx{选项}，选项可叠：q{n}（q_vel = n / 100）、n（观测噪声不加位姿方差）、
+# r（离群更新降权）、m（机动放宽，与 r 二选一）、k（已知修正平移）、d{n}（合并均值相距 < n / 100 的跟踪）。
+FX_RE = re.compile(r"_fx((?:q\d+|n|r|m|k|d\d+)+)$")
+FX_TOK = re.compile(r"q\d+|n|r|m|k|d\d+")
+ROBUST_D2, MANEUVER_SV = 9.21, 0.3                     # 二维 99% 的马氏距离平方；机动放宽给速度成员加的标准差
+PM_R, PM_THR = 3.0, 0.3                                # 预测偏离率：真盘离自己 3 米内，12 步里最大误差 > 0.3
+C1_FIX_NS, C1_FIX_SEED0 = "dirchk-c1-fix", 20261138    # 第 2c 步的新回合；6 个盘为 dirchk-c1-fix-n6（阶段 B 重做的设置）
+STREAM = None                                          # 第 2a 步：为列表时 run_full 每个回合追加一个列表，每步记跟踪器的输入（只记录）
+C1_MODES = ("c1-explore", "c1-diag", "c1-fix")
 
 
 def c1_ns(base, n_disks):
@@ -601,6 +610,100 @@ class ManagedTrackerV(t11c2b.ManagedTracker):
         self.t += 1
 
 
+def is_fx_arm(arm):
+    return arm.startswith(B2_MAIN + "_fx") and FX_RE.search(arm) is not None and FX_RE.search(arm).start() == len(B2_MAIN)
+
+
+def fx_opts(arm):
+    """阶段 C1-d 第 2 步：M_fx{选项} 的跟踪器选项；不是修法臂返回 None。"""
+    if "_fx" not in arm:
+        return None
+    if not is_fx_arm(arm):
+        raise ValueError(f"修法记号只接在 {B2_MAIN} 后面、放在最后：{arm}")
+    toks = FX_TOK.findall(FX_RE.search(arm).group(1))
+    kinds = [t[0] for t in toks]
+    if len(set(kinds)) != len(kinds) or ("r" in kinds and "m" in kinds):
+        raise ValueError(f"修法选项重复，或 r 与 m 同用：{arm}")
+    o = {"q_vel": None, "nopose": False, "robust": False, "maneuver": False, "known": False, "merge_r": None}
+    for t_ in toks:
+        if t_[0] == "q":
+            o["q_vel"] = int(t_[1:]) / 100
+        elif t_[0] == "d":
+            o["merge_r"] = int(t_[1:]) / 100
+        else:
+            o[{"n": "nopose", "r": "robust", "m": "maneuver", "k": "known"}[t_]] = True
+    if (o["q_vel"] is not None and not 0 < o["q_vel"] <= 1) or (o["merge_r"] is not None and not 0 < o["merge_r"] < 0.6):
+        raise ValueError(f"q 要在 (0, 1]、d 要在 (0, 0.6) 内：{arm}")
+    return o
+
+
+class TrackerFix(t11c2b.ManagedTracker):
+    """阶段 C1-d 第 2 步的修法候选：t11c2b.ManagedTracker 加 fx_opts 的选项；选项全关时与原样逐位相同。"""
+
+    def __init__(self, model, pillars, rng, sigma_fn, region, opts):
+        cfg = t10.FL.FilterConfig()
+        if opts["q_vel"] is not None:
+            cfg = dataclasses.replace(cfg, q_vel=opts["q_vel"])
+        super().__init__(model, pillars, rng, sigma_fn, region, cfg)
+        self.opts = opts
+
+    def _update(self, k, q, sig):
+        if self.opts["robust"] or self.opts["maneuver"]:
+            Hx = self.P[:, k]
+            nu = q - Hx.mean(0)
+            d2 = float(nu @ np.linalg.solve(np.cov(Hx.T) + np.eye(2) * sig ** 2, nu))
+            if d2 > ROBUST_D2:
+                if self.opts["robust"]:                  # 离群：观测方差乘 d² / 9.21
+                    sig = sig * math.sqrt(d2 / ROBUST_D2)
+                else:                                     # 机动：先放宽这条跟踪的速度
+                    self.V[:, k] = self.V[:, k] + self.rng.normal(0.0, MANEUVER_SV, self.V[:, k].shape)
+        super()._update(k, q, sig)
+
+    def step(self, z, a, heading, shift=None):
+        if shift is not None and self.P.shape[1]:          # 已知修正平移：估计位姿被柱子、被挡修正跳了多少，跟踪跟着平移
+            self.P = self.P + np.asarray(shift, float)
+        super().step(z, a, heading)
+        if self.opts["merge_r"] is not None and self.P.shape[1] > 1:
+            mu = self.P.mean(0)
+            order = sorted(range(mu.shape[0]), key=lambda k: (not self.conf[k], -self.hits[k], self.born[k], k))
+            keep = []
+            for k in order:
+                if all(np.linalg.norm(mu[k] - mu[j]) >= self.opts["merge_r"] for j in keep):
+                    keep.append(k)
+            if len(keep) < mu.shape[0]:
+                keep.sort()
+                self.P, self.V = self.P[:, keep], self.V[:, keep]
+                for name in ("last", "born", "hits", "conf", "miss"):
+                    setattr(self, name, [getattr(self, name)[k] for k in keep])
+
+
+def forecast_err(mu, pred, ep, t, a_true, a_est):
+    """阶段 C1-d 第 2 步的预测偏离：已确认跟踪的均值 mu [k, 2] 与它们一起往前推的 pred [H, k, 2]。
+    返回 [(跟踪序号, 真盘序号, 12 步里最大误差, 第 6 步误差, 第 12 步误差)]，只取离自己 3 米内、一对一配上的真盘；
+    未来位置换到这一步的估计坐标系；回合剩下不到 H 步时不算。只读，不耗随机数。"""
+    if t + t10.H >= len(ep.steps) or not len(mu):
+        return []
+    truth = ep.steps[t].positions
+    tm = truth - a_true + a_est
+    fut = np.stack([ep.steps[t + s].positions for s in range(1, t10.H + 1)]) - a_true + a_est
+    out = []
+    for k, j in match_tracks(mu, tm):
+        if np.linalg.norm(truth[j] - a_true) > PM_R:
+            continue
+        e = np.linalg.norm(pred[:, k] - fut[:, j], axis=-1)
+        out.append((k, j, float(e.max()), float(e[5]), float(e[-1])))
+    return out
+
+
+def log_pm(rec, tracker, pred, ep, t, a_true, a_est):
+    """回路里的预测偏离率（只记录）：rec["pm"] = [配上的近处真盘次数, 偏离次数]。"""
+    ks = tracker.confirmed()
+    mu = tracker.P[:, ks].mean(0) if ks else np.zeros((0, 2))
+    pm = rec.setdefault("pm", [0, 0])
+    for x in forecast_err(mu, pred, ep, t, a_true, a_est):
+        pm[0] += 1; pm[1] += x[2] > PM_THR
+
+
 def map_stats(est_map, true_pil):
     """回合结束时自建柱子地图的质量：每个地图条目到最近真柱子的柱心与半径误差；> 1.0 的算假柱子；没被覆盖的真柱子算漏掉。"""
     tp_ = np.array([(cx, cy) for cx, cy, _ in true_pil]).reshape(-1, 2)
@@ -677,6 +780,7 @@ def run_struct(ep, start, goal, model, rng, cf_models, lk=None, wl=None):
         tracker.step(z, a, heading)
         prev_near = record(tracker, rec, t, ep, a, a, cf_models)
         pred = tracker.predict(t10.H)
+        log_pm(rec, tracker, pred, ep, t, a, a)            # 阶段 C1-d 第 2 步：只记录
         if AUDIT:                                         # 修复 R5-b：只记录
             audit_tracks(tracker, ep.steps[t].positions, a, heading, rec)
         h, s = t10.plan(a, goal, field, pil, pred)
@@ -747,6 +851,13 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     if (tv or ty or tf) and not (gp and not tt and tv + ty + tf == 1):
         raise ValueError("_tv、_ty、_tf 只接在 _gp 上，彼此不同用，不与 _tt 同用")
     e_prev = None                                         # C1-d：上一次跟踪器更新时的估计位姿误差
+    fx = fx_opts(arm)                                     # C1-d 第 2 步：修法候选
+    if fx and (vel or gp or tt or tv or ty or tf):
+        raise ValueError("_fx 不与速度读出、理想臂同用")
+    if STREAM is not None:
+        if arm != B2_MAIN:
+            raise ValueError(f"只录 {B2_MAIN} 的检测流")
+        STREAM.append([])
     mpm = re.search(r"_pm(\d+)", arm)                     # 修复 R6：按成员分布规划，p* = n / 100
     pstar = int(mpm.group(1)) / 100 if mpm else None
     if pstar is not None and not (0 < pstar < 1 and at_k is not None and not (gp or tt or vel)):
@@ -819,7 +930,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
         if "_sig" in arm:                                    # T11g-3 诊断：σ(r) 整体放大，如 full_g_sig2
             sig_s = np.asarray(sig_s) * float(arm.split("_sig")[1].split("_")[0])
     pose_var = [0.0]
-    sigma_fn = lambda r: float(math.sqrt(np.interp(r, sig_c, sig_s) ** 2 + pose_var[0]))  # noqa: E731
+    nopose = bool(fx and fx["nopose"])                    # C1-d 第 2 步 n：观测噪声不加位姿方差
+    sigma_fn = lambda r: float(math.sqrt(np.interp(r, sig_c, sig_s) ** 2 + (0.0 if nopose else pose_var[0])))  # noqa: E731
     shift = t5.SHIFT_ALL if arm.endswith("_shift") else None
     if vel:
         tracker = ManagedTrackerV(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["struct90m" if r7 else "vism"])
@@ -834,11 +946,13 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
         else:
             det = VelDetector(pnet, vnet, shift, calib)
     else:
-        tracker = t11c2b.ManagedTracker(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["struct90m" if r7 else "vism"])
+        tracker = (TrackerFix(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["struct90m" if r7 else "vism"], fx) if fx else
+                   t11c2b.ManagedTracker(model, t11a.pad_pillars(()), rng, sigma_fn, t11c2b.REGION["struct90m" if r7 else "vism"]))
         det = (GDetector(pnet, g["net"], shift, g["cal"], TG3.raw_Gc if gcl else TG.raw_G, g.get("pilnet") if vp else None) if gmode
                else t11c2.VisualDetector(pnet, shift, calib))
     field, field_key = None, None
     ego_disp = np.zeros(2)
+    a_ref = a_est.copy()                                  # C1-d 第 2 步 k：上一步走完时的估计位姿；到跟踪器更新时的差 = 柱子与被挡修正
     for t in range(t10.MAX_STEPS):
         truth = ep.steps[t].positions
         p0_t = None                                       # 修复 R5：这一步被挡检验的 p0（只作记录）
@@ -1046,9 +1160,17 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
                 if e_prev is not None and tracker.P.shape[1]:
                     tracker.P = tracker.P + (e_now - e_prev)
                 e_prev = e_now
-            tracker.step(z, a_est, heading)
+            if STREAM is not None:                        # C1-d 第 2a 步：只记录
+                STREAM[-1].append({"t": t, "z": np.asarray(z, float).reshape(-1, 2).copy(), "a_est": a_est.copy(), "heading": float(heading),
+                                   "P": float(P), "pil": tracker.pillars, "a_true": a_true.copy(),
+                                   "delta": (a_est - a_ref).copy()})
+            if fx:
+                tracker.step(z, a_est, heading, (a_est - a_ref) if fx["known"] else None)
+            else:
+                tracker.step(z, a_est, heading)
         prev_near = record(tracker, rec, t, ep, a_true, a_est, cf_models)
         pred = tracker.predict(t10.H)
+        log_pm(rec, tracker, pred, ep, t, a_true, a_est)  # C1-d 第 2 步：只记录
         if AUDIT or gp or tt:                             # 修复 R5-b：真盘换到估计坐标系里与跟踪比
             tm_ = truth - a_true + a_est
             if AUDIT:
@@ -1151,6 +1273,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             else:                                         # 修复 R7-b：脖子每步最多转 wl
                 neck, heading = neck_step(neck, body, gaze, wl)
                 rec["n_lag"] += abs(E.wrap(heading - gaze)) > 1e-6
+        a_ref = a_est.copy()
         rec["pose_err"].append(float(np.linalg.norm(a_est - a_true)))
         rec["steps"] = t + 1                              # 修复 R5-b：用了几步
         dn = np.linalg.norm(ep.steps[t + 1].positions - a_true, axis=-1)
@@ -1182,6 +1305,10 @@ def summarize(res, sec):
     for x in trk:
         groups.setdefault(bin_label(x[0]), []).append(x[1])
     v["by_age"] = {k: {"median": med(g), "frac": len(g) / len(trk)} for k, g in groups.items()}
+    if all(r[1].get("pm") is not None for r in res):     # 阶段 C1-d 第 2 步：回路里的预测偏离率（只记录）
+        pm = np.array([r[1]["pm"] for r in res], float)
+        v["pred_miss"] = float(pm[:, 1].sum() / max(pm[:, 0].sum(), 1))
+        v["pm_ep"] = [[int(x) for x in r[1]["pm"]] for r in res]
     if res[0][1].get("steps") is not None:               # 修复 R5-b
         v["steps"] = [r[1].get("steps") for r in res]
     if res[0][1].get("audit") is not None:
@@ -1328,13 +1455,16 @@ def main() -> int:
     ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
     ap.add_argument("--freeze", type=Path, default=None, help="阶段 B final：冻结记录，核对不一致就不跑")
     ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2", "r3", "r4", "r5",
-                                                     "b2-dev", "b2-final", "c1-explore", "c1-diag"), default="t11e",
+                                                     "b2-dev", "b2-final", "c1-explore", "c1-diag", "c1-fix", "c1-fix6"), default="t11e",
                     help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
     ap.add_argument("--subset", type=Path, default=None,
                     help="修复 R5：只跑这些回合，JSON {种子: [回合号]}；每回合的随机数仍按原回合号取，结局可与整段逐回合比")
     ap.add_argument("--trace-arms", default="", help="修复 R5：这些臂逐步记录，写进 traces.json（只记录，不改行为）")
     ap.add_argument("--audit", action="store_true", help="修复 R5-b：每步核对规划看见的盘与真盘（只记录，不改行为）")
     ap.add_argument("--feat", action="store_true", help="修复 R5-c：含 --audit，另把每条已确认跟踪的特征写进 feats.npz（只记录，不改行为）")
+    ap.add_argument("--stream", action="store_true", help="阶段 C1-d 第 2a 步：只许 c1-diag、只跑 M、至多 100 个回合；"
+                    "录检测流并在同一进程里离线回放修法候选（C1/c1e_replay.py），结果写进 results.json 的 replay")
+    ap.add_argument("--replay-variants", default="", help="第 2a 步：回放哪些跟踪器（逗号分隔，fx 选项串或 base、tf_ideal）；空 = c1e_replay 的默认清单")
     ap.add_argument("--n-disks", type=int, default=6, help="阶段 C1：盘数；不是 6 时只许 --episodes-from c1-explore、c1-diag")
     ap.add_argument("--diagnostic-allow-unpassed-readout", action="store_true",
                     help="只作诊断：读出没过 T11e-1 判据也跑；必须配 --episodes-from t11d2，结果不算 T11e-2")
@@ -1375,23 +1505,42 @@ def main() -> int:
              "b2-dev": lambda i: setup_episode(i, B2_DEV_NS, 20261134),
              "b2-final": lambda i: setup_episode(i, B2_FINAL_NS, 20261135),
              "c1-explore": lambda i: setup_episode(i, c1_ns(C1_EXPLORE_NS, args.n_disks), C1_SEED0, args.n_disks),
-             "c1-diag": lambda i: setup_episode(i, c1_ns(C1_DIAG_NS, args.n_disks), C1_DIAG_SEED0, args.n_disks)}[args.episodes_from]
+             "c1-diag": lambda i: setup_episode(i, c1_ns(C1_DIAG_NS, args.n_disks), C1_DIAG_SEED0, args.n_disks),
+             "c1-fix": lambda i: setup_episode(i, c1_ns(C1_FIX_NS, args.n_disks), C1_FIX_SEED0, args.n_disks),
+             "c1-fix6": lambda i: setup_episode(i, c1_ns(C1_FIX_NS, 6), C1_FIX_SEED0, 6)}[args.episodes_from]
+    for a in arms:                                         # C1-d 第 2 步：修法记号先解析一遍，写错就在生成回合之前停
+        fx_opts(a)
+    if any(is_fx_arm(a) for a in arms) and args.episodes_from not in ("c1-diag", "c1-fix", "c1-fix6"):
+        raise RuntimeError("修法臂只在 c1-diag、c1-fix、c1-fix6 上跑")
+    if args.stream and (args.episodes_from != "c1-diag" or arms != [B2_MAIN] or args.episodes > 100):
+        raise RuntimeError(f"--stream 只许 c1-diag、只跑 {B2_MAIN}、至多 100 个回合（BOARD「阶段 C1-d 第 2 步细化」）")
     c1 = args.episodes_from in C1_MODES
     if (args.n_disks != 6) != c1 or (c1 and args.n_disks not in C1_DISKS):   # 守卫在生成回合之前
         raise RuntimeError(f"盘数不是 6 只许 {'、'.join(C1_MODES)}，盘数只许 {C1_DISKS}")
     if c1:
-        c1_arms = C1D_ARMS + C1D2_ARMS if args.episodes_from == "c1-diag" else C1_ARMS
-        if len(set(arms)) != len(arms) or set(arms) - set(c1_arms):
-            raise RuntimeError(f"{args.episodes_from} 只跑板上写的臂：" + ",".join(c1_arms))
+        c1_arms = {"c1-diag": C1D_ARMS + C1D2_ARMS, "c1-fix": ("struct90m_lk180_w15", B2_MAIN)}.get(args.episodes_from, C1_ARMS)
+        if len(set(arms)) != len(arms) or any(a not in c1_arms and not (args.episodes_from != "c1-explore" and is_fx_arm(a)) for a in arms):
+            raise RuntimeError(f"{args.episodes_from} 只跑板上写的臂：" + ",".join(c1_arms) + ("" if args.episodes_from == "c1-explore" else "，另加修法臂"))
+        if args.episodes_from == "c1-fix" and args.n_disks != 12:
+            raise RuntimeError("c1-fix 是 12 个盘；6 个盘用 c1-fix6")
         if args.subset or args.feat or args.trace_arms or args.diagnostic_allow_unpassed_readout:
             raise RuntimeError("阶段 C1 不允许 --subset、--feat、--trace-arms、诊断开关")
-        if args.audit and args.episodes_from != "c1-diag":
-            raise RuntimeError("阶段 C1 只在 c1-diag 上允许 --audit")
+        if args.audit and args.episodes_from == "c1-explore":
+            raise RuntimeError("阶段 C1 只在 c1-diag、c1-fix 上允许 --audit")
         if (args.gdir, args.gcdir, args.vdir, args.v4dir, args.pdir) != ("t11g-c1", "t11g-c1-confirm", "t11e1b", None, None):
             raise RuntimeError("阶段 C1 用 C1-a 修好的检测器：--gdir t11g-c1、--gcdir t11g-c1-confirm、--vdir t11e1b（BOARD「阶段 C1-a 结果」）")
         if (args.samples, args.steps, args.n_train_self, args.n_cal) != (20000, 1500, 400, t5.N_EVAL):
             raise RuntimeError(f"阶段 C1 的训练与校准规模同阶段 B 重做：--samples 20000 --steps 1500 --n-train-self 400 --n-cal {t5.N_EVAL}")
         args.skip_repro = True                             # 动力学在 12 个盘的世界上训练，T11d-2 的复现不适用；6 个盘的一致性另行核对
+    if args.episodes_from == "c1-fix6":                    # C1-d 第 2c 步：6 个盘不退化，用阶段 B 重做的设置
+        if len(set(arms)) != len(arms) or any(a != B2_MAIN and not is_fx_arm(a) for a in arms):
+            raise RuntimeError(f"c1-fix6 只跑 {B2_MAIN} 和修法臂")
+        if args.subset or args.feat or args.trace_arms or args.diagnostic_allow_unpassed_readout:
+            raise RuntimeError("c1-fix6 不允许 --subset、--feat、--trace-arms、诊断开关")
+        if (args.gdir, args.gcdir, args.vdir, args.v4dir, args.pdir) != ("t11g-b", "t11g3", "t11e1b", None, None):
+            raise RuntimeError("c1-fix6 用阶段 B 重做的读出：--gdir t11g-b、--gcdir t11g3、--vdir t11e1b")
+        if (args.samples, args.steps, args.n_train_self, args.n_cal) != (20000, 1500, 400, t5.N_EVAL):
+            raise RuntimeError(f"c1-fix6 的训练与校准规模同阶段 B 重做：--samples 20000 --steps 1500 --n-train-self 400 --n-cal {t5.N_EVAL}")
     if args.episodes_from == "b-final":                    # 登记段：先核对冻结，再生成 final 回合
         if args.freeze is None:
             raise RuntimeError("b-final 只能带 --freeze 跑")
@@ -1466,7 +1615,7 @@ def main() -> int:
     ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS, "a3c": A3C_NS, "b-dev": B_DEV_NS,
           "b-final": B_FINAL_NS, "r1": R1_NS, "r2": R2_NS, "r3": R3_NS, "r4": R4_NS, "r5": R5_NS,
           "b2-dev": B2_DEV_NS, "b2-final": B2_FINAL_NS, "c1-explore": c1_ns(C1_EXPLORE_NS, args.n_disks),
-          "c1-diag": c1_ns(C1_DIAG_NS, args.n_disks)}[args.episodes_from]
+          "c1-diag": c1_ns(C1_DIAG_NS, args.n_disks), "c1-fix": c1_ns(C1_FIX_NS, args.n_disks), "c1-fix6": c1_ns(C1_FIX_NS, 6)}[args.episodes_from]
     log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
     t11d2_ref = {r["seed"]: r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"]}
@@ -1478,7 +1627,7 @@ def main() -> int:
     if any(a not in arms for a in trace_arms):
         raise RuntimeError("--trace-arms 要在 --arms 里")
     traces = {}
-    global TRACE, AUDIT, FEAT
+    global TRACE, AUDIT, FEAT, STREAM
     AUDIT = args.audit or args.feat
     FEAT = args.feat
     if FEAT and args.episodes_from in STAGE_B:
@@ -1588,6 +1737,7 @@ def main() -> int:
             t10.SAFE = SAFE_MAIN
             TRACE = arm in trace_arms
             mrs = re.search(r"_rs(\d+)", arm)               # 修复 R5：零扰动对照，换一条随机数流
+            STREAM = [] if args.stream else None            # C1-d 第 2a 步：只录 M 的检测流
             try:
                 if arm == "oracle":                        # 完美假臂：真值未来位置、真位姿、已知地图（T10 的 oracle）
                     res = [(o["outcome"], {"near": 0, "trk": [], "cf": []}, None)
@@ -1623,6 +1773,7 @@ def main() -> int:
             finally:
                 t10.SAFE = safe0
                 TRACE = False
+                streams, STREAM = STREAM, None
             if arm in trace_arms:                           # 修复 R5：逐步记录另存，不进 results.json
                 traces.setdefault(seed, {})[arm] = [{"i": i, "outcome": o[0], "trace": o[1].get("trace", []), "end": o[1].get("end"),
                                                      "map": o[1].get("map")} for i, o in zip(idx, res)]
@@ -1634,6 +1785,15 @@ def main() -> int:
                                     arms=np.array(arms), data=np.array(feats, float).reshape(-1, 3 + len(FEAT_COLS)))
             v = summarize(res, time.time() - ta)
             row[arm] = v
+            if args.stream:                                 # C1-d 第 2a 步：同一进程里离线回放修法候选（同一个模型、σ(r) 表）
+                sys.path.insert(0, str(HERE.parent / "C1"))
+                import c1e_replay
+                if len(streams) != len(sel):
+                    raise RuntimeError("录下的检测流回合数不对")
+                tr_ = time.time()
+                row["replay"] = c1e_replay.replay(sys.modules[__name__], streams, sel, m_self, gpack["sig"]["cluster"], seed, log,
+                                                  [v_ for v_ in args.replay_variants.split(",") if v_] or None)
+                log(f"[s{seed} 回放] {time.time() - tr_:.0f}s")
             if args.episodes_from == "t11d2" and arm in t11d2_ref.get(seed, {}):
                 refo = t11d2_ref[seed][arm]["outcomes"]
                 if max(idx, default=-1) < len(refo):        # 复核 A42：回合不到 100 个或用了 --subset 时按回合号比，不再整表比

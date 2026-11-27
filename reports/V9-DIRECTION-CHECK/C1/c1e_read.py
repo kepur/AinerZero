@@ -1,0 +1,125 @@
+"""阶段 C1-d 第 2a 步的读数（BOARD「阶段 C1-d 第 2 步细化」的选法，开跑前定）：只读 results.json，不跑模型。
+
+用法（仓库根目录）：
+    .venv/bin/python reports/V9-DIRECTION-CHECK/C1/c1e_read.py reports/V9-DIRECTION-CHECK/C1/c1c reports/V9-DIRECTION-CHECK/C1/c1e [更多回放目录 …]
+第一个目录是 C1-c（核对 M 的逐回合结局）；之后的回放目录可以有几个（合起来那一轮另跑），各目录的 base 要逐回合相同。
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+
+M = "full_gc_bc_at30_lk180_w15"
+N_BOOT = 4000
+REL_MIN, COMBO_MIN = 0.10, 0.05
+COMP = {"q": "q", "n": "n", "r": "rm", "m": "rm", "k": "k", "d": "d"}
+ORDER = "qnrmkd"
+
+
+def toks(name):
+    out, i = [], 0
+    while i < len(name):
+        j = i + 1
+        while j < len(name) and name[j].isdigit():
+            j += 1
+        out.append(name[i:j]); i = j
+    return out
+
+
+def comps(name):
+    return {COMP[t[0]] for t in toks(name)}
+
+
+def combine(a, b):
+    return "".join(sorted(toks(a) + toks(b), key=lambda t: ORDER.index(t[0])))
+
+
+def main() -> int:
+    c1c = json.loads((Path(sys.argv[1]) / "results.json").read_text())
+    ref_out = {r["seed"]: r[M]["outcomes"] for r in c1c["runs"]}
+    V, base_ep, n_ep = {}, None, None
+    for d in sys.argv[2:]:
+        res = json.loads((Path(d) / "results.json").read_text())
+        runs = sorted(res["runs"], key=lambda r: r["seed"])
+        if [r["seed"] for r in runs] != [0, 1, 2]:
+            raise SystemExit(f"{d}：要三个种子")
+        for r in runs:
+            got = r[M]["outcomes"]
+            if got != ref_out[r["seed"]][:len(got)]:
+                raise SystemExit(f"{d} 种子 {r['seed']}：M 的逐回合结局与 C1-c 不同，检测流不是同一个回路录的")
+            if r["replay"]["episodes"] != list(range(len(got))):
+                raise SystemExit(f"{d}：回放的回合不是前 {len(got)} 个")
+        n_ep = len(runs[0][M]["outcomes"])
+        bep = [r["replay"]["results"]["base"]["joint"]["ep"] for r in runs]
+        if base_ep is None:
+            base_ep = bep
+        elif bep != base_ep:
+            raise SystemExit(f"{d}：base 的回放与第一个回放目录不同")
+        for name in runs[0]["replay"]["variants"]:
+            for col in runs[0]["replay"]["results"][name]:
+                key = name if col == "joint" else f"base:{col}"
+                V[key] = [r["replay"]["results"][name][col] for r in runs]
+    if any(len(x["ep"]) != n_ep for v in V.values() for x in v):
+        raise SystemExit("各臂回合数不同")
+    C = {k: np.array([x["ep"] for x in v], float) for k, v in V.items()}   # [种子, 回合, (次数, 偏离)]
+    rate = {k: float(c[..., 1].sum() / c[..., 0].sum()) for k, c in C.items()}
+    rng = np.random.default_rng(0)
+    idxs = [rng.integers(0, n_ep, n_ep) for _ in range(N_BOOT)]
+
+    def diff(a, b="base"):
+        vals = [C[a][:, ix, 1].sum() / C[a][:, ix, 0].sum() - C[b][:, ix, 1].sum() / C[b][:, ix, 0].sum() for ix in idxs]
+        lo, hi = np.percentile(vals, [2.5, 97.5])
+        return {"value": rate[a] - rate[b], "ci": [float(lo), float(hi)], "rel": 1 - rate[a] / rate[b]}
+
+    out = {"n_ep": n_ep, "rate": rate, "per_seed": {k: [x["miss_rate"] for x in v] for k, v in V.items()},
+           "verr_median": {k: [x["verr_median"] for x in v] for k, v in V.items()},
+           "by_age": {k: [x["by_age"] for x in v] for k, v in V.items()},
+           "by_contact": {k: [x["by_contact"] for x in v] for k, v in V.items()}, "diff": {}}
+    for k in V:
+        if k != "base":
+            out["diff"][k] = diff(k)
+    red = {k: out["diff"][k]["rel"] for k in ("base:tv", "base:ty", "tf_ideal") if k in out["diff"]}
+    out["consistent"] = bool(len(red) == 3 and red["base:tv"] > red["base:ty"] > red["tf_ideal"])
+    if "base:matched" in rate and "base:tv" in rate:
+        out["interaction_share"] = rate["base"] - rate["base:matched"]
+        out["velocity_share"] = rate["base:matched"] - rate["base:tv"]
+    cands = [k for k in V if k != "base" and not k.startswith("base:") and k != "tf_ideal"]
+    singles = [k for k in cands if len(toks(k)) == 1]
+    ok = sorted([k for k in singles if out["diff"][k]["rel"] >= REL_MIN and out["diff"][k]["ci"][1] < 0], key=lambda k: -out["diff"][k]["rel"])
+    out["eligible"] = ok
+    pick, combo, nxt = (ok[0] if ok else None), None, None
+    if len(ok) >= 2:
+        second = next((k for k in ok[1:] if not comps(k) & comps(ok[0])), None)
+        if second is not None:
+            combo = combine(ok[0], second)
+            if combo in V:
+                if rate[combo] <= (1 - COMBO_MIN) * rate[ok[0]]:
+                    pick = combo
+                out["combo_result"] = {"combo": combo, "rate": rate[combo], "best_single_rate": rate[ok[0]],
+                                       "rel_vs_best": 1 - rate[combo] / rate[ok[0]]}
+            else:
+                nxt = f"离线再跑合起来的 {combo}（base,{ok[0]},{combo}），再读"
+    out["pick"], out["combo"] = pick, combo
+    out["next"] = (nxt or (f"第 2b 步：回路检查 {M}_fx{pick}" if pick else "都不够格：转修年轻跟踪的速度初始化（同样先离线筛）"))
+    (Path(sys.argv[-1]) / "reading.json").write_text(json.dumps(out, ensure_ascii=False, indent=1))
+    print(f"前 {n_ep} 个回合 × 3 个种子；M 的逐回合结局与 C1-c 相同；偏离：3 米内配上的真盘，12 步里最大误差 > 0.3")
+    for k in V:
+        d = out["diff"].get(k)
+        ag = {g: round(float(np.mean([s[g]["miss_rate"] for s in out["by_age"][k] if g in s])), 3) for g in ("0-10", "11-20", "21+")}
+        ct = {g: round(float(np.mean([s[g]["miss_rate"] for s in out["by_contact"][k] if g in s])), 3) for g in ("none", "wall_pillar", "disk")}
+        print(f"  {k:14s} 偏离率 {rate[k]:.4f}（逐种子 " + " / ".join(f"{x:.3f}" for x in out["per_seed"][k]) + "）"
+              + (f"  差 {d['value']:+.4f} [{d['ci'][0]:+.4f}, {d['ci'][1]:+.4f}] 相对降 {d['rel']:+.1%}" if d else "")
+              + "  速度误差中位 " + " / ".join(f"{x:.3f}" for x in out["verr_median"][k]) + f"  按年龄 {ag}  按碰撞 {ct}")
+    if "interaction_share" in out:
+        print(f"  互相作用那一份（原样 − 配上推）{out['interaction_share']:+.4f}；纯速度（配上推 − 配上推加真速度）{out['velocity_share']:+.4f}")
+    print(f"  度量可信（降幅 tv > ty > tf_ideal）：{out['consistent']}（" + "，".join(f"{k} {v:+.1%}" for k, v in red.items()) + "）")
+    print(f"  够格：{ok or '无'}；合起来：{combo or '无'}" + (f"（比最好的单项相对降 {out['combo_result']['rel_vs_best']:+.1%}）" if "combo_result" in out else ""))
+    print(f"  选：{pick or '无'}；下一步：{out['next']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

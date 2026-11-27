@@ -1,0 +1,128 @@
+"""阶段 C1-d 第 2a 步（方向验证板，诊断，不进回路）：在 M 录下的检测流上离线回放跟踪器的修法候选。
+
+由 T10/t11e2.py --stream 在同一进程里调用，用同一个动力学模型和同一张 σ(r) 表。做法、度量与选法见
+reports/V9-DIRECTION-CHECK/BOARD.md「阶段 C1-d 第 2 步细化」。
+- 回放不闭合回路：朝向、走法、估计位姿、位姿方差、自建柱子都照录下的；
+- 每种跟踪器的随机数都用 [种子, 回合, 31]；
+- 主度量「预测偏离率」用 t11e2.forecast_err，与回路里记的相同。
+跟踪器：
+- base：原样（t11c2b.ManagedTracker）；
+- tf_ideal：每步更新前把跟踪平移真的位姿误差变化（同 _tf，用真值，只作校验）；
+- 其余是 t11e2.fx_opts 的选项串（如 q10、k、q20k），即 M_fx{选项串} 的跟踪器。
+列（只在 base 上另算，用真值，只作校验）：
+- joint：全部已确认跟踪的均值一起往前推（同规划）；
+- matched：只推一对一配上的跟踪；
+- tv：同 matched，速度换成真速度（对应 _tv）；
+- ty：同 matched，出生不到 11 步的换成真位置与真速度（对应 _ty）。
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+CANDIDATES = ("q10", "q20", "n", "r", "m", "k", "d45")
+DEFAULT = ("base", "tf_ideal") + CANDIDATES
+AGES = ((0, 10, "0-10"), (11, 20, "11-20"), (21, None, "21+"))
+
+
+def age_label(a):
+    for lo, hi, name in AGES:
+        if hi is None or a <= hi:
+            return name
+    raise ValueError(a)
+
+
+def summarize(rows, ep_counts, thr):
+    """rows：[(年龄, 碰撞类别, 最大误差, 第 6 步, 第 12 步, 速度误差)]；ep_counts：每个回合 [次数, 偏离次数]。"""
+    a = np.array([r[2:] for r in rows], float).reshape(-1, 4)
+    med = lambda x: float(np.median(x)) if len(x) else None  # noqa: E731
+    out = {"n": len(rows), "miss": int((a[:, 0] > thr).sum()), "miss_rate": float((a[:, 0] > thr).mean()) if len(a) else None,
+           "emax_median": med(a[:, 0]), "e6_median": med(a[:, 1]), "e12_median": med(a[:, 2]), "verr_median": med(a[:, 3]),
+           "emax_p90": float(np.percentile(a[:, 0], 90)) if len(a) else None, "by_age": {}, "by_contact": {}, "ep": ep_counts}
+    for key, pos in (("by_age", 0), ("by_contact", 1)):
+        groups = {}
+        for r, x in zip(rows, a):
+            groups.setdefault(r[pos], []).append(x)
+        for g, xs in sorted(groups.items()):
+            xs = np.array(xs)
+            out[key][g] = {"n": len(xs), "miss_rate": float((xs[:, 0] > thr).mean()), "verr_median": med(xs[:, 3])}
+    return out
+
+
+def replay(E, streams, sel, model, sig_table, seed, log, variants=None):
+    """E：t11e2 模块（由它的 main 传入，避免再导入一份）。streams[q] 是 sel[q] 回合的逐步记录。"""
+    variants = list(variants or DEFAULT)
+    if "base" not in variants:
+        raise ValueError("回放要带 base 作比较")
+    sc, ss = (np.asarray(x, float) for x in sig_table)
+    H = E.t10.H
+    res = {}
+    for name in variants:
+        opts = None if name in ("base", "tf_ideal") else E.fx_opts(E.B2_MAIN + "_fx" + name)
+        cols = ("joint", "matched", "tv", "ty") if name == "base" else ("joint",)
+        rows = {c: [] for c in cols}
+        epc = {c: [] for c in cols}
+        for (i, (ep, _s, _g)), st in zip(sel, streams):
+            rng = np.random.default_rng([seed, i, 31])
+            pv = [0.0]
+            nopose = bool(opts and opts["nopose"])
+            sigma_fn = lambda r, pv=pv, nopose=nopose: float(math.sqrt(np.interp(r, sc, ss) ** 2 + (0.0 if nopose else pv[0])))  # noqa: E731
+            region = E.t11c2b.REGION["vism"]
+            tracker = (E.TrackerFix(model, E.t11a.pad_pillars(()), rng, sigma_fn, region, opts) if opts else
+                       E.t11c2b.ManagedTracker(model, E.t11a.pad_pillars(()), rng, sigma_fn, region))
+            e_prev = None
+            cnt = {c: [0, 0] for c in cols}
+            for x in st:
+                t, a_est, a_true = x["t"], x["a_est"], x["a_true"]
+                tracker.pillars = x["pil"]
+                pv[0] = x["P"]
+                if name == "tf_ideal":
+                    e_now = a_est - a_true
+                    if e_prev is not None and tracker.P.shape[1]:
+                        tracker.P = tracker.P + (e_now - e_prev)
+                    e_prev = e_now
+                if opts:
+                    tracker.step(x["z"], a_est, x["heading"], x["delta"] if opts["known"] else None)
+                else:
+                    tracker.step(x["z"], a_est, x["heading"])
+                conf = tracker.confirmed()
+                if not conf:
+                    continue
+                mu, vmu = tracker.P[:, conf].mean(0), tracker.V[:, conf].mean(0)
+                vtrue = np.asarray(ep.steps[t].velocities, float)
+
+                def add(col, pairs, kmap):
+                    for k, j, emax, e6, e12 in pairs:
+                        kc = conf[kmap[k]]
+                        rows[col].append((age_label(tracker.t - 1 - tracker.born[kc]), E.contact_class(ep, t, j), emax, e6, e12,
+                                          float(np.linalg.norm(vmu[kmap[k]] - vtrue[j]))))
+                        cnt[col][0] += 1; cnt[col][1] += emax > E.PM_THR
+
+                add("joint", E.forecast_err(mu, tracker.predict(H), ep, t, a_true, a_est), list(range(len(conf))))
+                if name != "base":
+                    continue
+                tm = ep.steps[t].positions - a_true + a_est
+                mt = E.match_tracks(mu, tm)
+                if not mt:
+                    continue
+                kk, jj = [k for k, _ in mt], [j for _, j in mt]
+
+                def prop(p0, v0):
+                    p_, v_, out = p0[None].copy(), v0[None].copy(), []
+                    for _ in range(H):
+                        p_, v_ = tracker.model(p_, v_, tracker.pillars)[:2]
+                        out.append(p_[0])
+                    return np.stack(out)
+
+                young = np.array([tracker.t - 1 - tracker.born[conf[k]] <= E.TY_AGE for k in kk])
+                py, vy = mu[kk].copy(), vmu[kk].copy()
+                py[young], vy[young] = tm[jj][young], vtrue[jj][young]
+                for col, pred in (("matched", prop(mu[kk], vmu[kk])), ("tv", prop(mu[kk], vtrue[jj])), ("ty", prop(py, vy))):
+                    add(col, E.forecast_err(mu[kk], pred, ep, t, a_true, a_est), kk)
+            for c in cols:
+                epc[c].append(cnt[c])
+        res[name] = {c: summarize(rows[c], epc[c], E.PM_THR) for c in cols}
+        log(f"[s{seed} 回放 {name}] " + "；".join(
+            f"{c} 偏离率 {v['miss_rate']:.4f}（{v['n']} 次）速度误差中位 {v['verr_median']:.3f}" for c, v in res[name].items() if v["n"]))
+    return {"variants": variants, "thr": E.PM_THR, "r": E.PM_R, "results": res, "episodes": [int(i) for i, _ in sel]}
