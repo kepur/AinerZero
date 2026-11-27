@@ -18,6 +18,10 @@ reports/V9-DIRECTION-CHECK/BOARD.md「阶段 C1-d 第 2 步细化」。
 - matched：只推一对一配上的跟踪；
 - tv：同 matched，速度换成真速度（对应 _tv）；
 - ty：同 matched，出生不到 11 步的换成真位置与真速度（对应 _ty）。
+第三轮诊断另加三种分组（每一列都算，只读真值，不改跟踪器，不耗随机数；见 BOARD「阶段 C1-d 第 2a 步第三轮诊断」）：
+- by_since_contact：配上的真盘离上次接触（盘、墙或柱子，发生在 s → s+1）过了几步：1-5、6-15、16-30、31+、never；
+- by_since_update：跟踪离上次被检测更新过了几步：0、1-2、3-10、11+；
+- by_regime：coast（离上次更新 ≥ 3 步）；否则 recent（离上次接触 ≤ 15 步）；否则 steady。
 """
 from __future__ import annotations
 
@@ -29,6 +33,10 @@ CANDIDATES = ("q10", "q20", "n", "r", "m", "k", "d45")
 DEFAULT = ("base", "tf_ideal") + CANDIDATES
 DIAG = ("zsyn", "zng")
 AGES = ((0, 10, "0-10"), (11, 20, "11-20"), (21, None, "21+"))
+SINCE_C = ((1, 5, "1-5"), (6, 15, "6-15"), (16, 30, "16-30"), (31, None, "31+"))
+SINCE_U = ((0, 0, "0"), (1, 2, "1-2"), (3, 10, "3-10"), (11, None, "11+"))
+COAST_U, RECENT_C = 3, 15
+GROUPS = (("by_age", 0), ("by_contact", 1), ("by_since_contact", 6), ("by_since_update", 7), ("by_regime", 8))
 
 
 def age_label(a):
@@ -38,14 +46,43 @@ def age_label(a):
     raise ValueError(a)
 
 
+def bucket(x, table):
+    if x is None:
+        return "never"
+    for lo, hi, name in table:
+        if x >= lo and (hi is None or x <= hi):
+            return name
+    raise ValueError(x)
+
+
+def regime(since_u, since_c):
+    if since_u >= COAST_U:
+        return "coast"
+    return "recent" if since_c is not None and since_c <= RECENT_C else "steady"
+
+
+def last_contacts(ep):
+    """lc[t][j]：真盘 j 在 t 之前最近一次接触的步 s（接触发生在 s → s+1，s < t）；没有为 -1。只读真值。"""
+    n = len(ep.steps[0].positions)
+    cur, out = np.full(n, -1), []
+    for s in range(len(ep.steps)):
+        out.append(cur.copy())
+        for kind, i, k in ep.steps[s].contacts:
+            cur[i] = s
+            if kind == "disk":
+                cur[k] = s
+    return out
+
+
 def summarize(rows, ep_counts, thr):
-    """rows：[(年龄, 碰撞类别, 最大误差, 第 6 步, 第 12 步, 速度误差)]；ep_counts：每个回合 [次数, 偏离次数]。"""
-    a = np.array([r[2:] for r in rows], float).reshape(-1, 4)
+    """rows：[(年龄, 碰撞类别, 最大误差, 第 6 步, 第 12 步, 速度误差, 离上次接触, 离上次更新, 状态)]；ep_counts：每个回合 [次数, 偏离次数]。"""
+    a = np.array([r[2:6] for r in rows], float).reshape(-1, 4)
     med = lambda x: float(np.median(x)) if len(x) else None  # noqa: E731
     out = {"n": len(rows), "miss": int((a[:, 0] > thr).sum()), "miss_rate": float((a[:, 0] > thr).mean()) if len(a) else None,
            "emax_median": med(a[:, 0]), "e6_median": med(a[:, 1]), "e12_median": med(a[:, 2]), "verr_median": med(a[:, 3]),
-           "emax_p90": float(np.percentile(a[:, 0], 90)) if len(a) else None, "by_age": {}, "by_contact": {}, "ep": ep_counts}
-    for key, pos in (("by_age", 0), ("by_contact", 1)):
+           "emax_p90": float(np.percentile(a[:, 0], 90)) if len(a) else None, "ep": ep_counts}
+    for key, pos in GROUPS:
+        out[key] = {}
         groups = {}
         for r, x in zip(rows, a):
             groups.setdefault(r[pos], []).append(x)
@@ -80,6 +117,7 @@ def replay(E, streams, sel, model, sig_table, seed, log, variants=None):
             tracker = (E.TrackerFix(model, E.t11a.pad_pillars(()), rng, sigma_fn, region, opts) if opts else
                        E.t11c2b.ManagedTracker(model, E.t11a.pad_pillars(()), rng, sigma_fn, region))
             e_prev = None
+            lc = last_contacts(ep)
             cnt = {c: [0, 0] for c in cols}
             for x in st:
                 t, a_est, a_true = x["t"], x["a_est"], x["a_true"]
@@ -115,8 +153,11 @@ def replay(E, streams, sel, model, sig_table, seed, log, variants=None):
                 def add(col, pairs, kmap):
                     for k, j, emax, e6, e12 in pairs:
                         kc = conf[kmap[k]]
+                        su = tracker.t - 1 - tracker.last[kc]
+                        sc_ = int(t - lc[t][j]) if lc[t][j] >= 0 else None
                         rows[col].append((age_label(tracker.t - 1 - tracker.born[kc]), E.contact_class(ep, t, j), emax, e6, e12,
-                                          float(np.linalg.norm(vmu[kmap[k]] - vtrue[j]))))
+                                          float(np.linalg.norm(vmu[kmap[k]] - vtrue[j])),
+                                          bucket(sc_, SINCE_C), bucket(su, SINCE_U), regime(su, sc_)))
                         cnt[col][0] += 1; cnt[col][1] += emax > E.PM_THR
 
                 add("joint", E.forecast_err(mu, tracker.predict(H), ep, t, a_true, a_est), list(range(len(conf))))
