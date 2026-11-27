@@ -15,12 +15,13 @@ import numpy as np
 M = "full_gc_bc_at30_lk180_w15"
 N_BOOT = 4000
 REL_MIN, COMBO_MIN = 0.10, 0.05
-# 修法改哪处：q 与 y 都改速度过程噪声，p 改位置过程噪声，r 与 m 都改更新，s 改滤波预测的盘盘项
-COMP = {"q": "qv", "y": "qv", "p": "qp", "n": "n", "r": "rm", "m": "rm", "k": "k", "s": "s", "d": "d"}
-ORDER = "qpynrmksd"
+# 修法改哪处：q 与 y 都改速度过程噪声，p 改位置过程噪声，r、m、j 都改更新，s 改滤波预测的盘盘项，c 改快要接触时的速度噪声
+COMP = {"q": "qv", "y": "qv", "p": "qp", "n": "n", "r": "rm", "m": "rm", "j": "rm", "k": "k", "s": "s", "d": "d", "c": "c", "l": "l"}
+ORDER = "qpycjnrmksdl"
 DIAG = ("tf_ideal", "zsyn", "zng")                     # 诊断回放（用真值），不进候选
-MULTI = ("q02m",)                                      # 事先列出的多项候选（第二轮），与单项一样可以够格
+MULTI = ("q02m", "q02c20", "q02c40", "q01c40", "q02c40j6", "q02c40d50")   # 事先列出的多项候选（第二、三轮），与单项一样可以够格
 ROUND2 = ("q03", "q02", "q01", "p3", "y10", "s", "d50", "q02m")
+ROUND3 = ("c20", "c40", "q02c20", "q02c40", "q01c40", "j6", "q02c40j6", "q02c40d50")
 
 
 def toks(name):
@@ -107,8 +108,11 @@ def main() -> int:
             else:
                 nxt = f"离线再跑合起来的 {combo}（base,{ok[0]},{combo}），再读"
     out["pick"], out["combo"] = pick, combo
-    fallback = ("第二轮也都不够格：报告用户" if any(k in V for k in ROUND2) else "都不够格：转修年轻跟踪的速度初始化（同样先离线筛）")
-    out["next"] = (nxt or (f"第 2b 步：回路检查 {M}_fx{pick}" if pick else fallback))
+    r3 = any(k in V for k in ROUND3)
+    fallback = (f"第三轮离线没有够格的：第 2b 步只回路检查 {M}_fxl" if r3 else
+                "第二轮也都不够格：报告用户" if any(k in V for k in ROUND2) else "都不够格：转修年轻跟踪的速度初始化（同样先离线筛）")
+    go = f"第 2b 步：回路检查 {M}_fx{pick}、{M}_fxl、{M}_fx{pick}l" if r3 else f"第 2b 步：回路检查 {M}_fx{pick}"
+    out["next"] = (nxt or (go if pick else fallback))
     (Path(sys.argv[-1]) / "reading.json").write_text(json.dumps(out, ensure_ascii=False, indent=1))
     print(f"前 {n_ep} 个回合 × 3 个种子；M 的逐回合结局与 C1-c 相同；偏离：3 米内配上的真盘，12 步里最大误差 > 0.3")
     for k in V:

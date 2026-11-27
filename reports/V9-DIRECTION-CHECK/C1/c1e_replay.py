@@ -104,6 +104,8 @@ def replay(E, streams, sel, model, sig_table, seed, log, variants=None):
         if tuple(DIAG) != tuple(E.REPLAY_DIAG):
             raise RuntimeError("诊断回放名单与 t11e2 不同")
         opts = None if name in ("base", "tf_ideal") + DIAG else E.fx_opts(E.B2_MAIN + "_fx" + name)
+        if opts and opts["look"]:
+            raise ValueError(f"修法 l 改相机朝向，回放不闭合回路，不能回放：{name}")
         cols = ("joint", "matched", "tv", "ty") if name == "base" else ("joint",)
         rows = {c: [] for c in cols}
         epc = {c: [] for c in cols}

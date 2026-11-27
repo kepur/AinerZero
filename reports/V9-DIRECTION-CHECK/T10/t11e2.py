@@ -93,8 +93,9 @@ TY_AGE = 10                                            # C1-d：_ty 只换出生
 # r（离群更新降权）、m（机动放宽，与 r 二选一）、k（已知修正平移）、d{n}（合并均值相距 < n / 100 的跟踪）；
 # 第 2a 步第二轮另加：p{n}（q_pos = n / 1000）、y{n}（出生不超过 n 步的跟踪滤波预测不加速度过程噪声）、
 # s（滤波预测里每条跟踪单独推，不用盘盘项；预报仍一起推）。
-FX_RE = re.compile(r"_fx((?:q\d+|p\d+|y\d+|n|r|m|k|s|d\d+)+)$")
-FX_TOK = re.compile(r"q\d+|p\d+|y\d+|n|r|m|k|s|d\d+")
+FX_RE = re.compile(r"_fx((?:q\d+|p\d+|y\d+|c\d+|j\d+|n|r|m|k|s|l|d\d+)+)$")
+FX_TOK = re.compile(r"q\d+|p\d+|y\d+|c\d+|j\d+|n|r|m|k|s|l|d\d+")
+CONTACT_DV = 0.05                                      # 第 2a 步第三轮 c：滤波预测里有成员的速度被模型改了 > 0.05（反弹或盘盘项）算「预测到接触」
 REPLAY_DIAG = ("zsyn", "zng")                          # 第 2a 步第二轮的诊断回放（用真值换检测，只作诊断，见 C1/c1e_replay.py）
 ROBUST_D2, MANEUVER_SV = 9.21, 0.3                     # 二维 99% 的马氏距离平方；机动放宽给速度成员加的标准差
 PM_R, PM_THR = 3.0, 0.3                                # 预测偏离率：真盘离自己 3 米内，12 步里最大误差 > 0.3
@@ -304,18 +305,19 @@ def plan_risk(a, goal, field, pillars, mpred, reach, pstar, tie=True):
 
 
 # 修复 R7（主动去看）：_lk{L} 相机朝向与走的方向分开，最多偏 L 度；_lk0 永远往前看，只作核对。struct90m_lk{L} 是参照。
-def choose_gaze(tracker, a, a_next, fwd, pref, chosen, pred, lim):
+def choose_gaze(tracker, a, a_next, fwd, pref, chosen, pred, lim, stale=False):
     """下一帧的相机朝向。pref：不看盘规划出的候选 (h0, s0)；chosen：照原样规划出的 (h, s)；
-    pred：规划用的均值预测 [H, 已确认跟踪, 2]；fwd：往前看的朝向。返回 (朝向, 看的跟踪在 pred 里的序号或 None)。"""
+    pred：规划用的均值预测 [H, 已确认跟踪, 2]；fwd：往前看的朝向。返回 (朝向, 看的跟踪在 pred 里的序号或 None)。
+    stale（C1-d 第 2a 步第三轮 l）：没有挡路的跟踪要看时，改由 stale_gaze 去看久没更新的近处跟踪；挡路的跟踪已在视野里、或转不过去时照旧往前看。"""
     if tuple(pref) == tuple(chosen) or not pred.shape[1]:
-        return fwd, None
+        return stale_gaze(tracker, a, a_next, fwd, chosen, pred, lim) if stale else (fwd, None)
     h0, s0 = pref
     traj = a[None] + np.arange(1, t10.H + 1)[:, None] * (np.array([math.cos(h0), math.sin(h0)]) * s0)[None]
     d = np.linalg.norm(traj[:, None, :] - pred, axis=-1)            # [H, k]
     blk = d < t10.SAFE
     hit = [j for j in range(d.shape[1]) if blk[:, j].any()]
     if not hit:
-        return fwd, None
+        return stale_gaze(tracker, a, a_next, fwd, chosen, pred, lim) if stale else (fwd, None)
     j = min(hit, key=lambda j: (int(np.argmax(blk[:, j])), float(d[:, j].min()), j))
     q = pred[0, j]
     if tracker._in_region(q, a_next, fwd):
@@ -323,6 +325,34 @@ def choose_gaze(tracker, a, a_next, fwd, pref, chosen, pred, lim):
     off = E.wrap(math.atan2(q[1] - a_next[1], q[0] - a_next[0]) - fwd)
     g = fwd + max(-lim, min(lim, off))
     return (g, j) if tracker._in_region(q, a_next, g) else (fwd, None)
+
+
+STALE_U, STALE_R = 3, 3.0                              # C1-d 第 2a 步第三轮 l：离上次被检测更新 ≥ 3 步、3 米内算「久没更新的近处跟踪」
+
+
+def stale_gaze(tracker, a, a_next, fwd, chosen, pred, lim):
+    """C1-d 第 2a 步第三轮 l（只在回路里）：转头去看 3 米内、离上次被检测更新 ≥ STALE_U 步、又不在往前看的视野里的已确认跟踪。
+    按预测路径离自己要走的路（chosen）最近、再按更久没更新、再按序号排，取第一条转得过去（最多偏 lim）而且转过去就在视野里的。
+    只用自己的跟踪、地图与估计位姿。返回 (朝向, 序号或 None)。"""
+    ks = tracker.confirmed()
+    if pred.shape[1] != len(ks):
+        raise RuntimeError("l 要求规划预测与已确认跟踪一一对应")
+    h, s = chosen
+    traj = a[None] + np.arange(1, t10.H + 1)[:, None] * (np.array([math.cos(h), math.sin(h)]) * s)[None]
+    cand = []
+    for j, k in enumerate(ks):
+        q = pred[0, j]
+        su = tracker.t - 1 - tracker.last[k]
+        if su < STALE_U or np.linalg.norm(q - a_next) > STALE_R or tracker._in_region(q, a_next, fwd):
+            continue
+        cand.append((float(np.linalg.norm(pred[:, j] - traj, axis=-1).min()), -su, j))
+    for _, _, j in sorted(cand):
+        q = pred[0, j]
+        off = E.wrap(math.atan2(q[1] - a_next[1], q[0] - a_next[0]) - fwd)
+        g = fwd + max(-lim, min(lim, off))
+        if tracker._in_region(q, a_next, g):
+            return g, j
+    return fwd, None
 
 
 # 修复 R7-b（转速上限）：_lk{L}_w{w} 相机相对身体（走的方向）的角度「脖子」每步最多转 w 度；身体照旧每步可任意转。
@@ -613,6 +643,12 @@ class ManagedTrackerV(t11c2b.ManagedTracker):
         self.t += 1
 
 
+def predicted_contact(V, V2, dv=CONTACT_DV):
+    """第 2a 步第三轮 c：滤波预测前后的成员速度 V、V2 [M, n, 2]；哪些跟踪至少有一个成员的速度被模型改了 > dv（墙、柱子反弹或盘盘项）。
+    只用自己的跟踪、地图与模型。（冒烟后定：最初按离墙、柱子、别的跟踪的距离判，在真值上标出 34.5% 的盘·步，真接触只有 4.1%，太宽。）"""
+    return (np.linalg.norm(np.asarray(V2) - np.asarray(V), axis=-1) > dv).any(0)
+
+
 def is_fx_arm(arm):
     return arm.startswith(B2_MAIN + "_fx") and FX_RE.search(arm) is not None and FX_RE.search(arm).start() == len(B2_MAIN)
 
@@ -625,10 +661,10 @@ def fx_opts(arm):
         raise ValueError(f"修法记号只接在 {B2_MAIN} 后面、放在最后：{arm}")
     toks = FX_TOK.findall(FX_RE.search(arm).group(1))
     kinds = [t[0] for t in toks]
-    if len(set(kinds)) != len(kinds) or ("r" in kinds and "m" in kinds):
-        raise ValueError(f"修法选项重复，或 r 与 m 同用：{arm}")
+    if len(set(kinds)) != len(kinds) or sum(k in kinds for k in "rmj") > 1 or ("c" in kinds and "y" in kinds):
+        raise ValueError(f"修法选项重复，或 r、m、j 同用，或 c 与 y 同用：{arm}")
     o = {"q_vel": None, "q_pos": None, "young": None, "solo": False, "nopose": False, "robust": False, "maneuver": False,
-         "known": False, "merge_r": None}
+         "known": False, "merge_r": None, "contact_v": None, "man_d2": None, "look": False}
     for t_ in toks:
         if t_[0] == "q":
             o["q_vel"] = int(t_[1:]) / 100
@@ -638,11 +674,16 @@ def fx_opts(arm):
             o["young"] = int(t_[1:])
         elif t_[0] == "d":
             o["merge_r"] = int(t_[1:]) / 100
+        elif t_[0] == "c":
+            o["contact_v"] = int(t_[1:]) / 100
+        elif t_[0] == "j":
+            o["maneuver"], o["man_d2"] = True, float(int(t_[1:]))
         else:
-            o[{"n": "nopose", "r": "robust", "m": "maneuver", "k": "known", "s": "solo"}[t_]] = True
+            o[{"n": "nopose", "r": "robust", "m": "maneuver", "k": "known", "s": "solo", "l": "look"}[t_]] = True
     if (o["q_vel"] is not None and not 0 < o["q_vel"] <= 1) or (o["merge_r"] is not None and not 0 < o["merge_r"] < 0.6) \
-            or (o["q_pos"] is not None and not 0 <= o["q_pos"] <= 0.1) or (o["young"] is not None and not 1 <= o["young"] <= 30):
-        raise ValueError(f"q 要在 (0, 1]、d 要在 (0, 0.6)、p 要在 [0, 0.1]、y 要在 [1, 30] 内：{arm}")
+            or (o["q_pos"] is not None and not 0 <= o["q_pos"] <= 0.1) or (o["young"] is not None and not 1 <= o["young"] <= 30) \
+            or (o["contact_v"] is not None and not 0 < o["contact_v"] <= 1) or (o["man_d2"] is not None and not 1 <= o["man_d2"] <= 30):
+        raise ValueError(f"q、c 要在 (0, 1]、d 要在 (0, 0.6)、p 要在 [0, 0.1]、y、j 要在 [1, 30] 内：{arm}")
     return o
 
 
@@ -659,7 +700,8 @@ class TrackerFix(t11c2b.ManagedTracker):
         self.opts = opts
 
     def _filter_model(self, base, q_vel):
-        """滤波预测（只在 step 里用）：s 时每条跟踪单独推（不用盘盘项）；y 时年轻跟踪不加速度过程噪声，其余加 q_vel。
+        """滤波预测（只在 step 里用）：s 时每条跟踪单独推（不用盘盘项）；y 时年轻跟踪不加速度过程噪声，其余加 q_vel；
+        c 时模型预测到接触的跟踪（predicted_contact）速度过程噪声换成 c，其余加 q_vel。
         规划用的预报 predict() 仍用原模型一起推。"""
         o = self.opts
 
@@ -672,6 +714,9 @@ class TrackerFix(t11c2b.ManagedTracker):
             if o["young"] is not None:
                 old = np.array([self.t - b > o["young"] for b in self.born], float)[None, :, None]
                 V2 = V2 + self.rng.normal(0.0, q_vel, V2.shape) * old
+            if o["contact_v"] is not None:
+                sd = np.where(predicted_contact(V, V2), o["contact_v"], q_vel)[None, :, None]
+                V2 = V2 + self.rng.normal(0.0, 1.0, V2.shape) * sd
             return P2, V2
         return f
 
@@ -680,7 +725,7 @@ class TrackerFix(t11c2b.ManagedTracker):
             Hx = self.P[:, k]
             nu = q - Hx.mean(0)
             d2 = float(nu @ np.linalg.solve(np.cov(Hx.T) + np.eye(2) * sig ** 2, nu))
-            if d2 > ROBUST_D2:
+            if d2 > (self.opts["man_d2"] or ROBUST_D2):        # j{n}：机动放宽的门限换成 d² > n
                 if self.opts["robust"]:                  # 离群：观测方差乘 d² / 9.21
                     sig = sig * math.sqrt(d2 / ROBUST_D2)
                 else:                                     # 机动：先放宽这条跟踪的速度
@@ -690,11 +735,11 @@ class TrackerFix(t11c2b.ManagedTracker):
     def step(self, z, a, heading, shift=None):
         if shift is not None and self.P.shape[1]:          # 已知修正平移：估计位姿被柱子、被挡修正跳了多少，跟踪跟着平移
             self.P = self.P + np.asarray(shift, float)
-        if self.opts["solo"] or self.opts["young"] is not None:
+        if self.opts["solo"] or self.opts["young"] is not None or self.opts["contact_v"] is not None:
             model, cfg = self.model, self.cfg
             self.model = self._filter_model(model, cfg.q_vel)
-            if self.opts["young"] is not None:
-                self.cfg = dataclasses.replace(cfg, q_vel=0.0)    # 速度过程噪声改由 _filter_model 按年龄加
+            if self.opts["young"] is not None or self.opts["contact_v"] is not None:
+                self.cfg = dataclasses.replace(cfg, q_vel=0.0)    # 速度过程噪声改由 _filter_model 按年龄或快要接触加
             try:
                 super().step(z, a, heading)
             finally:
@@ -904,6 +949,8 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
     lk = math.radians(int(mlk.group(1))) if mlk else None
     if lk is not None and not (int(mlk.group(1)) <= 180 and at_k is not None and pstar is None and not vel):   # 阶段 C1-c：放开 _gp、_tt
         raise ValueError("_lk 的 L 要在 [0, 180] 内，只接在 _at 臂上，不与 _pm、速度读出同用")
+    if fx and fx["look"] and lk is None:
+        raise ValueError("修法 l 只接在带 _lk 的臂上")
     rec["n_look"] = 0
     mw = re.search(r"_w(\d+)", arm)                       # 修复 R7-b：脖子每步最多转 w 度（只接在 _lk 上）
     wl = math.radians(int(mw.group(1))) if mw else None
@@ -1268,7 +1315,7 @@ def run_full(arm, ep, start, goal, model, pnet, vnet, rng, calib, sig_table, sig
             fwd = h if s > 0 else heading
             a_next = a_est + np.array([math.cos(h), math.sin(h)]) * s
             pref = plan_tol(a_est, goal, field, pillars, np.zeros((t10.H, 0, 2)), tol_)
-            gaze, tgt = choose_gaze(tracker, a_est, a_next, fwd, pref, (h, s), pred, lk)
+            gaze, tgt = choose_gaze(tracker, a_est, a_next, fwd, pref, (h, s), pred, lk, bool(fx and fx["look"]))
             rec["n_look"] += tgt is not None
         ego_disp = np.zeros(2)
         last_cmd, last_blk = None, False
@@ -1555,8 +1602,8 @@ def main() -> int:
     if args.replay_variants and not args.stream:
         raise RuntimeError("--replay-variants 要和 --stream 一起用")
     for v_ in [v_ for v_ in args.replay_variants.split(",") if v_]:   # 回放清单也先解析，写错就在跑之前停
-        if v_ not in ("base", "tf_ideal") + REPLAY_DIAG:
-            fx_opts(B2_MAIN + "_fx" + v_)
+        if v_ not in ("base", "tf_ideal") + REPLAY_DIAG and fx_opts(B2_MAIN + "_fx" + v_)["look"]:
+            raise ValueError(f"修法 l 改相机朝向，只能在回路里跑，不能离线回放：{v_}")
     c1 = args.episodes_from in C1_MODES
     if (args.n_disks != 6) != c1 or (c1 and args.n_disks not in C1_DISKS):   # 守卫在生成回合之前
         raise RuntimeError(f"盘数不是 6 只许 {'、'.join(C1_MODES)}，盘数只许 {C1_DISKS}")

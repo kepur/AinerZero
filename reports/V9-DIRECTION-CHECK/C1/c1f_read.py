@@ -3,7 +3,11 @@
 用法（仓库根目录）：
     第 2b 步：.venv/bin/python reports/V9-DIRECTION-CHECK/C1/c1f_read.py dev reports/V9-DIRECTION-CHECK/C1/c1c <2b 目录>
     第 2c 步：.venv/bin/python reports/V9-DIRECTION-CHECK/C1/c1f_read.py confirm <12 个盘的目录> <6 个盘的目录>
-M′ 是结果里唯一的修法臂（M_fx…）。区间同 C1-c：按回合整簇重抽样，4000 次，随机种子 0。
+2c 的 M′ 是结果里唯一的修法臂（M_fx…）。2b 可以有几个修法臂（第三轮：M_fx{X}、M_fxl、M_fx{X}l），各自与 C1-c 的 M 配对：
+- 过：增益 ≥ +0.03 且下界 > 0；
+- 选：过了的里面增益最大的单项；合起来的（选项串里同时有 X 与 l）也过、而且比过了的最好单项增益再高 ≥ 0.02 时取合起来的；
+- 都不过：只有一个修法臂时照第一轮的写法；几个时报告用户。
+区间同 C1-c：按回合整簇重抽样，4000 次，随机种子 0。
 """
 from __future__ import annotations
 
@@ -18,7 +22,7 @@ REF = "struct90m_lk180_w15"
 N_BOOT = 4000
 
 
-def load(d, arms_needed, mode, n_disks):
+def load(d, arms_needed, mode, n_disks, multi=False):
     res = json.loads((Path(d) / "results.json").read_text())
     runs = sorted(res["runs"], key=lambda r: r["seed"])
     if [r["seed"] for r in runs] != [0, 1, 2]:
@@ -26,12 +30,12 @@ def load(d, arms_needed, mode, n_disks):
     if res["args"].get("episodes_from") != mode or str(res["args"].get("n_disks")) != str(n_disks):
         raise SystemExit(f"{d}：不是 {mode}、{n_disks} 个盘")
     fx = sorted({a for r in runs for a in r if isinstance(r[a], dict) and a.startswith(M + "_fx")})
-    if len(fx) != 1 or any(fx[0] not in r for r in runs):
-        raise SystemExit(f"{d}：要正好一个修法臂，三个种子都有")
+    if (not fx if multi else len(fx) != 1) or any(a not in r for a in fx for r in runs):
+        raise SystemExit(f"{d}：要{'至少' if multi else '正好'}一个修法臂，三个种子都有")
     for a in arms_needed:
         if any(a not in r for r in runs):
             raise SystemExit(f"{d}：缺 {a}")
-    return runs, fx[0]
+    return runs, (fx if multi else fx[0])
 
 
 def mat(runs, a):
@@ -70,14 +74,41 @@ def fmt(x):
     return f"{x['value']:+.3f} [{x['ci'][0]:+.3f}, {x['ci'][1]:+.3f}]  配对 {x['paired'][0]} 比 {x['paired'][1]}  逐种子 {x['per_seed']}"
 
 
+def dev_multi(cr, runs, fxs, out_dir):
+    g = {a: diff(mat(runs, a), mat(cr, M)) for a in fxs}
+    ok = {a: bool(g[a]["value"] >= 0.03 and g[a]["ci"][0] > 0) for a in fxs}
+    opt = {a: a[len(M) + 3:] for a in fxs}
+    combo = [a for a in fxs if opt[a].endswith("l") and len(opt[a]) > 1]
+    singles = [a for a in fxs if a not in combo]
+    sp = sorted([a for a in singles if ok[a]], key=lambda a: -g[a]["value"])
+    pick = sp[0] if sp else None
+    for a in combo:
+        if ok[a] and (pick is None or g[a]["value"] >= g[pick]["value"] + 0.02):
+            pick = a
+    v = {"arms_fx": fxs, "gain": g, "pass": ok, "pick": pick,
+         "next": f"第 2c 步：新回合确认 {pick}" if pick else "都不过：报告用户",
+         "arms": {a: stats(r_, a) for a, r_ in [(M, cr)] + [(a, runs) for a in fxs]}}
+    (Path(out_dir) / "reading.json").write_text(json.dumps(v, ensure_ascii=False, indent=1))
+    print("第 2b 步（c1-diag 300 × 3，M 取自 C1-c；几个修法臂各自与 M 配对）")
+    for a in [M] + fxs:
+        show(a, v["arms"][a])
+    for a in fxs:
+        print(f"  {a[len(M):]:12s} − M {fmt(g[a])}  过（≥ +0.03 且下界 > 0）：{ok[a]}")
+    print(f"  选：{pick or '无'}；下一步：{v['next']}")
+    return 0
+
+
 def main() -> int:
     mode = sys.argv[1]
     if mode == "dev":
         c1c = json.loads((Path(sys.argv[2]) / "results.json").read_text())
         cr = sorted(c1c["runs"], key=lambda r: r["seed"])
-        runs, fx = load(sys.argv[3], [], "c1-diag", 12)
-        if len(runs[0][fx]["outcomes"]) != len(cr[0][M]["outcomes"]):
+        runs, fxs = load(sys.argv[3], [], "c1-diag", 12, multi=True)
+        if any(len(runs[0][a]["outcomes"]) != len(cr[0][M]["outcomes"]) for a in fxs):
             raise SystemExit("回合数与 C1-c 不同")
+        if len(fxs) > 1:
+            return dev_multi(cr, runs, fxs, sys.argv[3])
+        fx = fxs[0]
         d = diff(mat(runs, fx), mat(cr, M))
         v = {"arm": fx, "gain": d, "pass": bool(d["value"] >= 0.03 and d["ci"][0] > 0),
              "arms": {M: stats(cr, M), fx: stats(runs, fx)}}
