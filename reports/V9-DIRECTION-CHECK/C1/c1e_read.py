@@ -15,8 +15,12 @@ import numpy as np
 M = "full_gc_bc_at30_lk180_w15"
 N_BOOT = 4000
 REL_MIN, COMBO_MIN = 0.10, 0.05
-COMP = {"q": "q", "n": "n", "r": "rm", "m": "rm", "k": "k", "d": "d"}
-ORDER = "qnrmkd"
+# 修法改哪处：q 与 y 都改速度过程噪声，p 改位置过程噪声，r 与 m 都改更新，s 改滤波预测的盘盘项
+COMP = {"q": "qv", "y": "qv", "p": "qp", "n": "n", "r": "rm", "m": "rm", "k": "k", "s": "s", "d": "d"}
+ORDER = "qpynrmksd"
+DIAG = ("tf_ideal", "zsyn", "zng")                     # 诊断回放（用真值），不进候选
+MULTI = ("q02m",)                                      # 事先列出的多项候选（第二轮），与单项一样可以够格
+ROUND2 = ("q03", "q02", "q01", "p3", "y10", "s", "d50", "q02m")
 
 
 def toks(name):
@@ -86,8 +90,8 @@ def main() -> int:
     if "base:matched" in rate and "base:tv" in rate:
         out["interaction_share"] = rate["base"] - rate["base:matched"]
         out["velocity_share"] = rate["base:matched"] - rate["base:tv"]
-    cands = [k for k in V if k != "base" and not k.startswith("base:") and k != "tf_ideal"]
-    singles = [k for k in cands if len(toks(k)) == 1]
+    cands = [k for k in V if k != "base" and not k.startswith("base:") and k not in DIAG]
+    singles = [k for k in cands if len(toks(k)) == 1 or k in MULTI]
     ok = sorted([k for k in singles if out["diff"][k]["rel"] >= REL_MIN and out["diff"][k]["ci"][1] < 0], key=lambda k: -out["diff"][k]["rel"])
     out["eligible"] = ok
     pick, combo, nxt = (ok[0] if ok else None), None, None
@@ -103,7 +107,8 @@ def main() -> int:
             else:
                 nxt = f"离线再跑合起来的 {combo}（base,{ok[0]},{combo}），再读"
     out["pick"], out["combo"] = pick, combo
-    out["next"] = (nxt or (f"第 2b 步：回路检查 {M}_fx{pick}" if pick else "都不够格：转修年轻跟踪的速度初始化（同样先离线筛）"))
+    fallback = ("第二轮也都不够格：报告用户" if any(k in V for k in ROUND2) else "都不够格：转修年轻跟踪的速度初始化（同样先离线筛）")
+    out["next"] = (nxt or (f"第 2b 步：回路检查 {M}_fx{pick}" if pick else fallback))
     (Path(sys.argv[-1]) / "reading.json").write_text(json.dumps(out, ensure_ascii=False, indent=1))
     print(f"前 {n_ep} 个回合 × 3 个种子；M 的逐回合结局与 C1-c 相同；偏离：3 米内配上的真盘，12 步里最大误差 > 0.3")
     for k in V:

@@ -8,7 +8,11 @@ reports/V9-DIRECTION-CHECK/BOARD.md「阶段 C1-d 第 2 步细化」。
 跟踪器：
 - base：原样（t11c2b.ManagedTracker）；
 - tf_ideal：每步更新前把跟踪平移真的位姿误差变化（同 _tf，用真值，只作校验）；
-- 其余是 t11e2.fx_opts 的选项串（如 q10、k、q20k），即 M_fx{选项串} 的跟踪器。
+- 其余是 t11e2.fx_opts 的选项串（如 q10、k、q20k），即 M_fx{选项串} 的跟踪器；
+- 第二轮另加两个诊断回放（原样跟踪器，用真值换检测，只作诊断）：
+  - zsyn：与真盘一对一配上（1.0 米内）的检测换成「这一步估计坐标系里的真位置 + 独立的 N(0, σ(r)²)」，没配上的照旧；
+    噪声随机数用 [种子, 回合, 37]，跟踪器的仍用 [种子, 回合, 31]；
+  - zng：只留配上的检测（删掉幽灵与重复检测），配上的照录下的。
 列（只在 base 上另算，用真值，只作校验）：
 - joint：全部已确认跟踪的均值一起往前推（同规划）；
 - matched：只推一对一配上的跟踪；
@@ -23,6 +27,7 @@ import numpy as np
 
 CANDIDATES = ("q10", "q20", "n", "r", "m", "k", "d45")
 DEFAULT = ("base", "tf_ideal") + CANDIDATES
+DIAG = ("zsyn", "zng")
 AGES = ((0, 10, "0-10"), (11, 20, "11-20"), (21, None, "21+"))
 
 
@@ -59,12 +64,15 @@ def replay(E, streams, sel, model, sig_table, seed, log, variants=None):
     H = E.t10.H
     res = {}
     for name in variants:
-        opts = None if name in ("base", "tf_ideal") else E.fx_opts(E.B2_MAIN + "_fx" + name)
+        if tuple(DIAG) != tuple(E.REPLAY_DIAG):
+            raise RuntimeError("诊断回放名单与 t11e2 不同")
+        opts = None if name in ("base", "tf_ideal") + DIAG else E.fx_opts(E.B2_MAIN + "_fx" + name)
         cols = ("joint", "matched", "tv", "ty") if name == "base" else ("joint",)
         rows = {c: [] for c in cols}
         epc = {c: [] for c in cols}
         for (i, (ep, _s, _g)), st in zip(sel, streams):
             rng = np.random.default_rng([seed, i, 31])
+            nrng = np.random.default_rng([seed, i, 37])
             pv = [0.0]
             nopose = bool(opts and opts["nopose"])
             sigma_fn = lambda r, pv=pv, nopose=nopose: float(math.sqrt(np.interp(r, sc, ss) ** 2 + (0.0 if nopose else pv[0])))  # noqa: E731
@@ -82,10 +90,22 @@ def replay(E, streams, sel, model, sig_table, seed, log, variants=None):
                     if e_prev is not None and tracker.P.shape[1]:
                         tracker.P = tracker.P + (e_now - e_prev)
                     e_prev = e_now
+                z = x["z"]
+                if name in DIAG:
+                    z = np.asarray(z, float).reshape(-1, 2)
+                    tz = ep.steps[t].positions - a_true + a_est
+                    mz = E.match_tracks(z, tz)
+                    if name == "zng":
+                        z = z[sorted(k for k, _ in mz)]
+                    else:
+                        z = z.copy()
+                        for k, j in sorted(mz):
+                            sd = float(np.interp(float(np.linalg.norm(z[k] - a_est)), sc, ss))
+                            z[k] = tz[j] + nrng.normal(0.0, sd, 2)
                 if opts:
-                    tracker.step(x["z"], a_est, x["heading"], x["delta"] if opts["known"] else None)
+                    tracker.step(z, a_est, x["heading"], x["delta"] if opts["known"] else None)
                 else:
-                    tracker.step(x["z"], a_est, x["heading"])
+                    tracker.step(z, a_est, x["heading"])
                 conf = tracker.confirmed()
                 if not conf:
                     continue

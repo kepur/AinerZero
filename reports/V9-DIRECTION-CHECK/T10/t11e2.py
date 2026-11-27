@@ -90,9 +90,12 @@ C1D_ARMS = ("struct90m_lk180_w15", B2_MAIN, B2_MAIN + "_gp", B2_MAIN + "_tt", "f
 C1D2_ARMS = (B2_MAIN + "_gp_tv", B2_MAIN + "_gp_ty", B2_MAIN + "_gp_tf")   # 阶段 C1-d 第 1 步：拆跟踪状态这一份
 TY_AGE = 10                                            # C1-d：_ty 只换出生不到 11 步（0–10 步）的跟踪
 # 阶段 C1-d 第 2 步（BOARD「阶段 C1-d 第 2 步细化」）：修法候选 M_fx{选项}，选项可叠：q{n}（q_vel = n / 100）、n（观测噪声不加位姿方差）、
-# r（离群更新降权）、m（机动放宽，与 r 二选一）、k（已知修正平移）、d{n}（合并均值相距 < n / 100 的跟踪）。
-FX_RE = re.compile(r"_fx((?:q\d+|n|r|m|k|d\d+)+)$")
-FX_TOK = re.compile(r"q\d+|n|r|m|k|d\d+")
+# r（离群更新降权）、m（机动放宽，与 r 二选一）、k（已知修正平移）、d{n}（合并均值相距 < n / 100 的跟踪）；
+# 第 2a 步第二轮另加：p{n}（q_pos = n / 1000）、y{n}（出生不超过 n 步的跟踪滤波预测不加速度过程噪声）、
+# s（滤波预测里每条跟踪单独推，不用盘盘项；预报仍一起推）。
+FX_RE = re.compile(r"_fx((?:q\d+|p\d+|y\d+|n|r|m|k|s|d\d+)+)$")
+FX_TOK = re.compile(r"q\d+|p\d+|y\d+|n|r|m|k|s|d\d+")
+REPLAY_DIAG = ("zsyn", "zng")                          # 第 2a 步第二轮的诊断回放（用真值换检测，只作诊断，见 C1/c1e_replay.py）
 ROBUST_D2, MANEUVER_SV = 9.21, 0.3                     # 二维 99% 的马氏距离平方；机动放宽给速度成员加的标准差
 PM_R, PM_THR = 3.0, 0.3                                # 预测偏离率：真盘离自己 3 米内，12 步里最大误差 > 0.3
 C1_FIX_NS, C1_FIX_SEED0 = "dirchk-c1-fix", 20261138    # 第 2c 步的新回合；6 个盘为 dirchk-c1-fix-n6（阶段 B 重做的设置）
@@ -624,16 +627,22 @@ def fx_opts(arm):
     kinds = [t[0] for t in toks]
     if len(set(kinds)) != len(kinds) or ("r" in kinds and "m" in kinds):
         raise ValueError(f"修法选项重复，或 r 与 m 同用：{arm}")
-    o = {"q_vel": None, "nopose": False, "robust": False, "maneuver": False, "known": False, "merge_r": None}
+    o = {"q_vel": None, "q_pos": None, "young": None, "solo": False, "nopose": False, "robust": False, "maneuver": False,
+         "known": False, "merge_r": None}
     for t_ in toks:
         if t_[0] == "q":
             o["q_vel"] = int(t_[1:]) / 100
+        elif t_[0] == "p":
+            o["q_pos"] = int(t_[1:]) / 1000
+        elif t_[0] == "y":
+            o["young"] = int(t_[1:])
         elif t_[0] == "d":
             o["merge_r"] = int(t_[1:]) / 100
         else:
-            o[{"n": "nopose", "r": "robust", "m": "maneuver", "k": "known"}[t_]] = True
-    if (o["q_vel"] is not None and not 0 < o["q_vel"] <= 1) or (o["merge_r"] is not None and not 0 < o["merge_r"] < 0.6):
-        raise ValueError(f"q 要在 (0, 1]、d 要在 (0, 0.6) 内：{arm}")
+            o[{"n": "nopose", "r": "robust", "m": "maneuver", "k": "known", "s": "solo"}[t_]] = True
+    if (o["q_vel"] is not None and not 0 < o["q_vel"] <= 1) or (o["merge_r"] is not None and not 0 < o["merge_r"] < 0.6) \
+            or (o["q_pos"] is not None and not 0 <= o["q_pos"] <= 0.1) or (o["young"] is not None and not 1 <= o["young"] <= 30):
+        raise ValueError(f"q 要在 (0, 1]、d 要在 (0, 0.6)、p 要在 [0, 0.1]、y 要在 [1, 30] 内：{arm}")
     return o
 
 
@@ -644,8 +653,27 @@ class TrackerFix(t11c2b.ManagedTracker):
         cfg = t10.FL.FilterConfig()
         if opts["q_vel"] is not None:
             cfg = dataclasses.replace(cfg, q_vel=opts["q_vel"])
+        if opts["q_pos"] is not None:
+            cfg = dataclasses.replace(cfg, q_pos=opts["q_pos"])
         super().__init__(model, pillars, rng, sigma_fn, region, cfg)
         self.opts = opts
+
+    def _filter_model(self, base, q_vel):
+        """滤波预测（只在 step 里用）：s 时每条跟踪单独推（不用盘盘项）；y 时年轻跟踪不加速度过程噪声，其余加 q_vel。
+        规划用的预报 predict() 仍用原模型一起推。"""
+        o = self.opts
+
+        def f(P, V, pillars):
+            M_, n_ = P.shape[:2]
+            out = base(P.reshape(M_ * n_, 1, 2), V.reshape(M_ * n_, 1, 2), pillars) if o["solo"] else base(P, V, pillars)
+            if len(out) != 2:
+                raise RuntimeError("s、y 只接均值模型")
+            P2, V2 = (np.asarray(x).reshape(M_, n_, 2) for x in out)
+            if o["young"] is not None:
+                old = np.array([self.t - b > o["young"] for b in self.born], float)[None, :, None]
+                V2 = V2 + self.rng.normal(0.0, q_vel, V2.shape) * old
+            return P2, V2
+        return f
 
     def _update(self, k, q, sig):
         if self.opts["robust"] or self.opts["maneuver"]:
@@ -662,7 +690,17 @@ class TrackerFix(t11c2b.ManagedTracker):
     def step(self, z, a, heading, shift=None):
         if shift is not None and self.P.shape[1]:          # 已知修正平移：估计位姿被柱子、被挡修正跳了多少，跟踪跟着平移
             self.P = self.P + np.asarray(shift, float)
-        super().step(z, a, heading)
+        if self.opts["solo"] or self.opts["young"] is not None:
+            model, cfg = self.model, self.cfg
+            self.model = self._filter_model(model, cfg.q_vel)
+            if self.opts["young"] is not None:
+                self.cfg = dataclasses.replace(cfg, q_vel=0.0)    # 速度过程噪声改由 _filter_model 按年龄加
+            try:
+                super().step(z, a, heading)
+            finally:
+                self.model, self.cfg = model, cfg
+        else:
+            super().step(z, a, heading)
         if self.opts["merge_r"] is not None and self.P.shape[1] > 1:
             mu = self.P.mean(0)
             order = sorted(range(mu.shape[0]), key=lambda k: (not self.conf[k], -self.hits[k], self.born[k], k))
@@ -1514,6 +1552,11 @@ def main() -> int:
         raise RuntimeError("修法臂只在 c1-diag、c1-fix、c1-fix6 上跑")
     if args.stream and (args.episodes_from != "c1-diag" or arms != [B2_MAIN] or args.episodes > 100):
         raise RuntimeError(f"--stream 只许 c1-diag、只跑 {B2_MAIN}、至多 100 个回合（BOARD「阶段 C1-d 第 2 步细化」）")
+    if args.replay_variants and not args.stream:
+        raise RuntimeError("--replay-variants 要和 --stream 一起用")
+    for v_ in [v_ for v_ in args.replay_variants.split(",") if v_]:   # 回放清单也先解析，写错就在跑之前停
+        if v_ not in ("base", "tf_ideal") + REPLAY_DIAG:
+            fx_opts(B2_MAIN + "_fx" + v_)
     c1 = args.episodes_from in C1_MODES
     if (args.n_disks != 6) != c1 or (c1 and args.n_disks not in C1_DISKS):   # 守卫在生成回合之前
         raise RuntimeError(f"盘数不是 6 只许 {'、'.join(C1_MODES)}，盘数只许 {C1_DISKS}")
