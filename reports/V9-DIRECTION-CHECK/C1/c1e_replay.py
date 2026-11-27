@@ -22,6 +22,11 @@ reports/V9-DIRECTION-CHECK/BOARD.md「阶段 C1-d 第 2 步细化」。
 - by_since_contact：配上的真盘离上次接触（盘、墙或柱子，发生在 s → s+1）过了几步：1-5、6-15、16-30、31+、never；
 - by_since_update：跟踪离上次被检测更新过了几步：0、1-2、3-10、11+；
 - by_regime：coast（离上次更新 ≥ 3 步）；否则 recent（离上次接触 ≤ 15 步）；否则 steady。
+第四轮另加两列上限（只在 base 上，用真值，只作诊断；见 BOARD「阶段 C1-d 第 2a 步第四轮」）：
+- ls：同 matched，速度换成「真接触分段的最小二乘」：这个真盘上次接触之后（接触在 s → s+1，取 s+1 起）、到这一步为止，
+  与它一对一配上（1.0 米内）的检测按匀速直线拟合；少于 3 个点时用跟踪器的速度；
+- lsp：同 ls，起点位置也换成拟合在这一步的位置；
+- 两列的速度误差记的是拟合速度（其余列记跟踪器的）；只读真值与录下的检测，不耗随机数。
 """
 from __future__ import annotations
 
@@ -36,6 +41,7 @@ AGES = ((0, 10, "0-10"), (11, 20, "11-20"), (21, None, "21+"))
 SINCE_C = ((1, 5, "1-5"), (6, 15, "6-15"), (16, 30, "16-30"), (31, None, "31+"))
 SINCE_U = ((0, 0, "0"), (1, 2, "1-2"), (3, 10, "3-10"), (11, None, "11+"))
 COAST_U, RECENT_C = 3, 15
+LS_MIN = 3
 GROUPS = (("by_age", 0), ("by_contact", 1), ("by_since_contact", 6), ("by_since_update", 7), ("by_regime", 8))
 
 
@@ -74,6 +80,19 @@ def last_contacts(ep):
     return out
 
 
+def ls_fit(hist, s0, t, dt, nmin=LS_MIN):
+    """hist：[(步, 位置 [2])]（每步至多一个）；取 s0 ≤ 步 ≤ t 的点按 p = p_t + v (步 − t) dt 拟合。点不够返回 None，否则 (p_t, v)。"""
+    pts = [(tau, p) for tau, p in hist if s0 <= tau <= t]
+    if len(pts) < nmin:
+        return None
+    tau = (np.array([q[0] for q in pts], float) - t) * dt
+    if len(set(tau.tolist())) != len(tau):
+        raise ValueError("同一步有两个点")
+    A = np.stack([np.ones_like(tau), tau], 1)
+    coef = np.linalg.lstsq(A, np.stack([np.asarray(q[1], float) for q in pts]), rcond=None)[0]
+    return coef[0], coef[1]
+
+
 def summarize(rows, ep_counts, thr):
     """rows：[(年龄, 碰撞类别, 最大误差, 第 6 步, 第 12 步, 速度误差, 离上次接触, 离上次更新, 状态)]；ep_counts：每个回合 [次数, 偏离次数]。"""
     a = np.array([r[2:6] for r in rows], float).reshape(-1, 4)
@@ -100,13 +119,14 @@ def replay(E, streams, sel, model, sig_table, seed, log, variants=None):
     sc, ss = (np.asarray(x, float) for x in sig_table)
     H = E.t10.H
     res = {}
+    cover = [0, 0]                                   # ls 列：配上的跟踪里拟合点够的次数、总次数（只在 base 上记）
     for name in variants:
         if tuple(DIAG) != tuple(E.REPLAY_DIAG):
             raise RuntimeError("诊断回放名单与 t11e2 不同")
         opts = None if name in ("base", "tf_ideal") + DIAG else E.fx_opts(E.B2_MAIN + "_fx" + name)
         if opts and opts["look"]:
             raise ValueError(f"修法 l 改相机朝向，回放不闭合回路，不能回放：{name}")
-        cols = ("joint", "matched", "tv", "ty") if name == "base" else ("joint",)
+        cols = ("joint", "matched", "tv", "ty", "ls", "lsp") if name == "base" else ("joint",)
         rows = {c: [] for c in cols}
         epc = {c: [] for c in cols}
         for (i, (ep, _s, _g)), st in zip(sel, streams):
@@ -120,6 +140,7 @@ def replay(E, streams, sel, model, sig_table, seed, log, variants=None):
                        E.t11c2b.ManagedTracker(model, E.t11a.pad_pillars(()), rng, sigma_fn, region))
             e_prev = None
             lc = last_contacts(ep)
+            hist = {}
             cnt = {c: [0, 0] for c in cols}
             for x in st:
                 t, a_est, a_true = x["t"], x["a_est"], x["a_true"]
@@ -131,6 +152,10 @@ def replay(E, streams, sel, model, sig_table, seed, log, variants=None):
                         tracker.P = tracker.P + (e_now - e_prev)
                     e_prev = e_now
                 z = x["z"]
+                if name == "base":
+                    zz = np.asarray(z, float).reshape(-1, 2)
+                    for k, j in E.match_tracks(zz, ep.steps[t].positions - a_true + a_est):
+                        hist.setdefault(j, []).append((t, zz[k].copy()))
                 if name in DIAG:
                     z = np.asarray(z, float).reshape(-1, 2)
                     tz = ep.steps[t].positions - a_true + a_est
@@ -152,13 +177,13 @@ def replay(E, streams, sel, model, sig_table, seed, log, variants=None):
                 mu, vmu = tracker.P[:, conf].mean(0), tracker.V[:, conf].mean(0)
                 vtrue = np.asarray(ep.steps[t].velocities, float)
 
-                def add(col, pairs, kmap):
+                def add(col, pairs, kmap, vel=None):
                     for k, j, emax, e6, e12 in pairs:
                         kc = conf[kmap[k]]
                         su = tracker.t - 1 - tracker.last[kc]
                         sc_ = int(t - lc[t][j]) if lc[t][j] >= 0 else None
                         rows[col].append((age_label(tracker.t - 1 - tracker.born[kc]), E.contact_class(ep, t, j), emax, e6, e12,
-                                          float(np.linalg.norm(vmu[kmap[k]] - vtrue[j])),
+                                          float(np.linalg.norm((vmu[kmap[k]] if vel is None else vel[k]) - vtrue[j])),
                                           bucket(sc_, SINCE_C), bucket(su, SINCE_U), regime(su, sc_)))
                         cnt[col][0] += 1; cnt[col][1] += emax > E.PM_THR
 
@@ -183,9 +208,15 @@ def replay(E, streams, sel, model, sig_table, seed, log, variants=None):
                 py[young], vy[young] = tm[jj][young], vtrue[jj][young]
                 for col, pred in (("matched", prop(mu[kk], vmu[kk])), ("tv", prop(mu[kk], vtrue[jj])), ("ty", prop(py, vy))):
                     add(col, E.forecast_err(mu[kk], pred, ep, t, a_true, a_est), kk)
+                fits = [ls_fit(hist.get(j, ()), lc[t][j] + 1, t, E.t10.W.DT) for j in jj]
+                vl = np.array([f[1] if f else vmu[k] for f, k in zip(fits, kk)])
+                pl = np.array([f[0] if f else mu[k] for f, k in zip(fits, kk)])
+                cover[0] += sum(f is not None for f in fits); cover[1] += len(fits)
+                for col, pred in (("ls", prop(mu[kk], vl)), ("lsp", prop(pl, vl))):
+                    add(col, E.forecast_err(mu[kk], pred, ep, t, a_true, a_est), kk, vl)
             for c in cols:
                 epc[c].append(cnt[c])
         res[name] = {c: summarize(rows[c], epc[c], E.PM_THR) for c in cols}
         log(f"[s{seed} 回放 {name}] " + "；".join(
             f"{c} 偏离率 {v['miss_rate']:.4f}（{v['n']} 次）速度误差中位 {v['verr_median']:.3f}" for c, v in res[name].items() if v["n"]))
-    return {"variants": variants, "thr": E.PM_THR, "r": E.PM_R, "results": res, "episodes": [int(i) for i, _ in sel]}
+    return {"variants": variants, "thr": E.PM_THR, "r": E.PM_R, "results": res, "episodes": [int(i) for i, _ in sel], "ls_cover": cover}

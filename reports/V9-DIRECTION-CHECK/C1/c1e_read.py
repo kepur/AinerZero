@@ -3,6 +3,7 @@
 用法（仓库根目录）：
     .venv/bin/python reports/V9-DIRECTION-CHECK/C1/c1e_read.py reports/V9-DIRECTION-CHECK/C1/c1c reports/V9-DIRECTION-CHECK/C1/c1e [更多回放目录 …]
 第一个目录是 C1-c（核对 M 的逐回合结局）；之后的回放目录可以有几个（合起来那一轮另跑），各目录的 base 要逐回合相同。
+第四轮（回放里有 base:ls 列）另读上限：base:ls、base:lsp 与 base:matched 比的相对降，取大的（BOARD「阶段 C1-d 第 2a 步第四轮」）。
 """
 from __future__ import annotations
 
@@ -19,9 +20,11 @@ REL_MIN, COMBO_MIN = 0.10, 0.05
 COMP = {"q": "qv", "y": "qv", "p": "qp", "n": "n", "r": "rm", "m": "rm", "j": "rm", "k": "k", "s": "s", "d": "d", "c": "c", "l": "l"}
 ORDER = "qpycjnrmksdl"
 DIAG = ("tf_ideal", "zsyn", "zng")                     # 诊断回放（用真值），不进候选
-MULTI = ("q02m", "q02c20", "q02c40", "q01c40", "q02c40j6", "q02c40d50")   # 事先列出的多项候选（第二、三轮），与单项一样可以够格
+MULTI = ("q02m", "q02c20", "q02c40", "q01c40", "q02c40j6", "q02c40d50",   # 事先列出的多项候选（第二、三、四轮），与单项一样可以够格
+         "q01m", "q01j6", "q01j4", "q02j4", "q01j6d50")
 ROUND2 = ("q03", "q02", "q01", "p3", "y10", "s", "d50", "q02m")
 ROUND3 = ("c20", "c40", "q02c20", "q02c40", "q01c40", "j6", "q02c40j6", "q02c40d50")
+BOUND_GO, BOUND_MIN = 0.18, 0.10                       # 第四轮上限：≥ 18% 回路里约合 +0.03（按 tv 离线 −49% 对回路 +0.081 线性折算，粗略）
 
 
 def toks(name):
@@ -108,10 +111,27 @@ def main() -> int:
             else:
                 nxt = f"离线再跑合起来的 {combo}（base,{ok[0]},{combo}），再读"
     out["pick"], out["combo"] = pick, combo
+    r4 = "base:ls" in V
+    if r4:
+        out["bound"] = {c: diff(f"base:{c}", "base:matched") for c in ("ls", "lsp")}
+        out["bound_rel"] = max(v["rel"] for v in out["bound"].values())
+        for k in V:                                   # 按状态的偏离率（各种子按样本数合起来；只在第四轮记）
+            if "by_regime" in V[k][0]:
+                reg = {}
+                for x in V[k]:
+                    for g, c in x["by_regime"].items():
+                        t_ = reg.setdefault(g, [0, 0]); t_[0] += c["n"]; t_[1] += round(c["n"] * c["miss_rate"])
+                out.setdefault("by_regime", {})[k] = {g: v[1] / v[0] for g, v in sorted(reg.items())}
     r3 = any(k in V for k in ROUND3)
     fallback = (f"第三轮离线没有够格的：第 2b 步只回路检查 {M}_fxl" if r3 else
                 "第二轮也都不够格：报告用户" if any(k in V for k in ROUND2) else "都不够格：转修年轻跟踪的速度初始化（同样先离线筛）")
-    go = f"第 2b 步：回路检查 {M}_fx{pick}、{M}_fxl、{M}_fx{pick}l" if r3 else f"第 2b 步：回路检查 {M}_fx{pick}"
+    go = f"第 2b 步：回路检查 {M}_fx{pick}、{M}_fxl、{M}_fx{pick}l" if (r3 and not r4) else f"第 2b 步：回路检查 {M}_fx{pick}"
+    if r4:
+        R = out["bound_rel"]
+        fallback = (f"第四轮离线没有够格的；上限相对降 {R:.1%} ≥ {BOUND_GO:.0%}：第五轮做不用真值的分段最小二乘速度（先离线筛）" if R >= BOUND_GO else
+                    f"第四轮离线没有够格的；上限相对降 {R:.1%}，在 {BOUND_MIN:.0%} 与 {BOUND_GO:.0%} 之间：第五轮照做不用真值的分段最小二乘速度，"
+                    "但上限本身在回路里可能也到不了 +0.03" if R >= BOUND_MIN else
+                    f"第四轮离线没有够格的；上限也只降 {R:.1%} < {BOUND_MIN:.0%}：从这条检测流把速度估准也到不了门，报告用户")
     out["next"] = (nxt or (go if pick else fallback))
     (Path(sys.argv[-1]) / "reading.json").write_text(json.dumps(out, ensure_ascii=False, indent=1))
     print(f"前 {n_ep} 个回合 × 3 个种子；M 的逐回合结局与 C1-c 相同；偏离：3 米内配上的真盘，12 步里最大误差 > 0.3")
@@ -122,6 +142,13 @@ def main() -> int:
         print(f"  {k:14s} 偏离率 {rate[k]:.4f}（逐种子 " + " / ".join(f"{x:.3f}" for x in out["per_seed"][k]) + "）"
               + (f"  差 {d['value']:+.4f} [{d['ci'][0]:+.4f}, {d['ci'][1]:+.4f}] 相对降 {d['rel']:+.1%}" if d else "")
               + "  速度误差中位 " + " / ".join(f"{x:.3f}" for x in out["verr_median"][k]) + f"  按年龄 {ag}  按碰撞 {ct}")
+    if "by_regime" in out:
+        print("  按状态的偏离率（coast / recent / steady）：")
+        for k, v in out["by_regime"].items():
+            print(f"    {k:14s} " + " / ".join(f"{v.get(g, float('nan')):.3f}" for g in ("coast", "recent", "steady")))
+    if r4:
+        print("  上限（与 base:matched 比）：" + "；".join(f"{c} 差 {v['value']:+.4f} [{v['ci'][0]:+.4f}, {v['ci'][1]:+.4f}] 相对降 {v['rel']:+.1%}"
+                                                    for c, v in out["bound"].items()) + f"；取 {out['bound_rel']:.1%}")
     if "interaction_share" in out:
         print(f"  互相作用那一份（原样 − 配上推）{out['interaction_share']:+.4f}；纯速度（配上推 − 配上推加真速度）{out['velocity_share']:+.4f}")
     print(f"  度量可信（降幅 tv > ty > tf_ideal）：{out['consistent']}（" + "，".join(f"{k} {v:+.1%}" for k, v in red.items()) + "）")
