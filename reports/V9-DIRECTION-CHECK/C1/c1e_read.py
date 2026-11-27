@@ -4,6 +4,7 @@
     .venv/bin/python reports/V9-DIRECTION-CHECK/C1/c1e_read.py reports/V9-DIRECTION-CHECK/C1/c1c reports/V9-DIRECTION-CHECK/C1/c1e [更多回放目录 …]
 第一个目录是 C1-c（核对 M 的逐回合结局）；之后的回放目录可以有几个（合起来那一轮另跑），各目录的 base 要逐回合相同。
 第四轮（回放里有 base:ls 列）另读上限：base:ls、base:lsp 与 base:matched 比的相对降，取大的（BOARD「阶段 C1-d 第 2a 步第四轮」）。
+第五轮（候选里有 ROUND5 的）：w… 各自收回了上限的几成（相对降 / 上限），没有够格的就报告用户（BOARD「阶段 C1-d 第 2a 步第五轮」）。
 """
 from __future__ import annotations
 
@@ -16,14 +17,18 @@ import numpy as np
 M = "full_gc_bc_at30_lk180_w15"
 N_BOOT = 4000
 REL_MIN, COMBO_MIN = 0.10, 0.05
-# 修法改哪处：q 与 y 都改速度过程噪声，p 改位置过程噪声，r、m、j 都改更新，s 改滤波预测的盘盘项，c 改快要接触时的速度噪声
-COMP = {"q": "qv", "y": "qv", "p": "qp", "n": "n", "r": "rm", "m": "rm", "j": "rm", "k": "k", "s": "s", "d": "d", "c": "c", "l": "l"}
-ORDER = "qpycjnrmksdl"
+# 修法改哪处：q 与 y 都改速度过程噪声，p 改位置过程噪声，r、m、j 都改更新，s 改滤波预测的盘盘项，c 改快要接触时的速度噪声，
+# w、b、h、f 都改预报用的速度（第五轮）
+COMP = {"q": "qv", "y": "qv", "p": "qp", "n": "n", "r": "rm", "m": "rm", "j": "rm", "k": "k", "s": "s", "d": "d", "c": "c", "l": "l",
+        "w": "ls", "b": "ls", "h": "ls", "f": "ls"}
+ORDER = "qpycjwbhfnrmksdl"
 DIAG = ("tf_ideal", "zsyn", "zng")                     # 诊断回放（用真值），不进候选
 MULTI = ("q02m", "q02c20", "q02c40", "q01c40", "q02c40j6", "q02c40d50",   # 事先列出的多项候选（第二、三、四轮），与单项一样可以够格
-         "q01m", "q01j6", "q01j4", "q02j4", "q01j6d50")
+         "q01m", "q01j6", "q01j4", "q02j4", "q01j6d50",
+         "w9b", "w14b", "w9bh20", "w9bf", "w14bf", "w9bfd50")
 ROUND2 = ("q03", "q02", "q01", "p3", "y10", "s", "d50", "q02m")
 ROUND3 = ("c20", "c40", "q02c20", "q02c40", "q01c40", "j6", "q02c40j6", "q02c40d50")
+ROUND5 = ("w9b", "w14b", "w9", "w9bh20", "w9bf", "w14bf", "w9bfd50")
 BOUND_GO, BOUND_MIN = 0.18, 0.10                       # 第四轮上限：≥ 18% 回路里约合 +0.03（按 tv 离线 −49% 对回路 +0.081 线性折算，粗略）
 
 
@@ -48,7 +53,7 @@ def combine(a, b):
 def main() -> int:
     c1c = json.loads((Path(sys.argv[1]) / "results.json").read_text())
     ref_out = {r["seed"]: r[M]["outcomes"] for r in c1c["runs"]}
-    V, base_ep, n_ep = {}, None, None
+    V, base_ep, n_ep, wcov = {}, None, None, {}
     for d in sys.argv[2:]:
         res = json.loads((Path(d) / "results.json").read_text())
         runs = sorted(res["runs"], key=lambda r: r["seed"])
@@ -66,6 +71,9 @@ def main() -> int:
             base_ep = bep
         elif bep != base_ep:
             raise SystemExit(f"{d}：base 的回放与第一个回放目录不同")
+        for r in runs:
+            for name, c in r["replay"].get("w_cover", {}).items():
+                t_ = wcov.setdefault(name, [0, 0]); t_[0] += c[0]; t_[1] += c[1]
         for name in runs[0]["replay"]["variants"]:
             for col in runs[0]["replay"]["results"][name]:
                 key = name if col == "joint" else f"base:{col}"
@@ -123,6 +131,12 @@ def main() -> int:
                         t_ = reg.setdefault(g, [0, 0]); t_[0] += c["n"]; t_[1] += round(c["n"] * c["miss_rate"])
                 out.setdefault("by_regime", {})[k] = {g: v[1] / v[0] for g, v in sorted(reg.items())}
     r3 = any(k in V for k in ROUND3)
+    r5 = any(k in V for k in ROUND5)
+    if r5:
+        if not r4:
+            raise SystemExit("第五轮要有上限列 base:ls")
+        out["w_cover"] = {k: v[0] / v[1] for k, v in wcov.items() if v[1]}
+        out["recovered"] = {k: out["diff"][k]["rel"] / out["bound_rel"] for k in V if k in ROUND5}
     fallback = (f"第三轮离线没有够格的：第 2b 步只回路检查 {M}_fxl" if r3 else
                 "第二轮也都不够格：报告用户" if any(k in V for k in ROUND2) else "都不够格：转修年轻跟踪的速度初始化（同样先离线筛）")
     go = f"第 2b 步：回路检查 {M}_fx{pick}、{M}_fxl、{M}_fx{pick}l" if (r3 and not r4) else f"第 2b 步：回路检查 {M}_fx{pick}"
@@ -132,6 +146,9 @@ def main() -> int:
                     f"第四轮离线没有够格的；上限相对降 {R:.1%}，在 {BOUND_MIN:.0%} 与 {BOUND_GO:.0%} 之间：第五轮照做不用真值的分段最小二乘速度，"
                     "但上限本身在回路里可能也到不了 +0.03" if R >= BOUND_MIN else
                     f"第四轮离线没有够格的；上限也只降 {R:.1%} < {BOUND_MIN:.0%}：从这条检测流把速度估准也到不了门，报告用户")
+    if r5:
+        fallback = (f"第五轮离线没有够格的：不用真值的分段最小二乘最多收回上限（{out['bound_rel']:.1%}）的 "
+                    f"{max(out['recovered'].values()):.0%}，报告用户")
     out["next"] = (nxt or (go if pick else fallback))
     (Path(sys.argv[-1]) / "reading.json").write_text(json.dumps(out, ensure_ascii=False, indent=1))
     print(f"前 {n_ep} 个回合 × 3 个种子；M 的逐回合结局与 C1-c 相同；偏离：3 米内配上的真盘，12 步里最大误差 > 0.3")
@@ -149,6 +166,9 @@ def main() -> int:
     if r4:
         print("  上限（与 base:matched 比）：" + "；".join(f"{c} 差 {v['value']:+.4f} [{v['ci'][0]:+.4f}, {v['ci'][1]:+.4f}] 相对降 {v['rel']:+.1%}"
                                                     for c, v in out["bound"].items()) + f"；取 {out['bound_rel']:.1%}")
+    if r5:
+        print("  第五轮：收回上限的几成 " + "，".join(f"{k} {v:+.0%}" for k, v in out["recovered"].items())
+              + "；预报里用拟合速度的占比 " + "，".join(f"{k} {v:.2f}" for k, v in out["w_cover"].items()))
     if "interaction_share" in out:
         print(f"  互相作用那一份（原样 − 配上推）{out['interaction_share']:+.4f}；纯速度（配上推 − 配上推加真速度）{out['velocity_share']:+.4f}")
     print(f"  度量可信（降幅 tv > ty > tf_ideal）：{out['consistent']}（" + "，".join(f"{k} {v:+.1%}" for k, v in red.items()) + "）")

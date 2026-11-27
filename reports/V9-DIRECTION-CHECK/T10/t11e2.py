@@ -93,8 +93,12 @@ TY_AGE = 10                                            # C1-d：_ty 只换出生
 # r（离群更新降权）、m（机动放宽，与 r 二选一）、k（已知修正平移）、d{n}（合并均值相距 < n / 100 的跟踪）；
 # 第 2a 步第二轮另加：p{n}（q_pos = n / 1000）、y{n}（出生不超过 n 步的跟踪滤波预测不加速度过程噪声）、
 # s（滤波预测里每条跟踪单独推，不用盘盘项；预报仍一起推）。
-FX_RE = re.compile(r"_fx((?:q\d+|p\d+|y\d+|c\d+|j\d+|n|r|m|k|s|l|d\d+)+)$")
-FX_TOK = re.compile(r"q\d+|p\d+|y\d+|c\d+|j\d+|n|r|m|k|s|l|d\d+")
+# 第 2a 步第五轮另加（BOARD「阶段 C1-d 第 2a 步第五轮」）：w{n}（预报的速度换成自己分段的最小二乘，残差 d² > n 断段）、
+# b（模型预测到这条跟踪接触时也断段，要配 w）、h{n}（分段只留最近 n 步，要配 w）、
+# f（拟合速度与滤波速度按方差加权合起来，分段有 2 个点就用；要配 w）。
+FX_RE = re.compile(r"_fx((?:q\d+|p\d+|y\d+|c\d+|j\d+|w\d+|h\d+|b|f|n|r|m|k|s|l|d\d+)+)$")
+FX_TOK = re.compile(r"q\d+|p\d+|y\d+|c\d+|j\d+|w\d+|h\d+|b|f|n|r|m|k|s|l|d\d+")
+LS_NMIN = 3                                            # 第五轮 w：分段里至少 3 个点才用拟合速度，否则用滤波的（同第四轮上限列 ls）
 CONTACT_DV = 0.05                                      # 第 2a 步第三轮 c：滤波预测里有成员的速度被模型改了 > 0.05（反弹或盘盘项）算「预测到接触」
 REPLAY_DIAG = ("zsyn", "zng")                          # 第 2a 步第二轮的诊断回放（用真值换检测，只作诊断，见 C1/c1e_replay.py）
 ROBUST_D2, MANEUVER_SV = 9.21, 0.3                     # 二维 99% 的马氏距离平方；机动放宽给速度成员加的标准差
@@ -663,8 +667,11 @@ def fx_opts(arm):
     kinds = [t[0] for t in toks]
     if len(set(kinds)) != len(kinds) or sum(k in kinds for k in "rmj") > 1 or ("c" in kinds and "y" in kinds):
         raise ValueError(f"修法选项重复，或 r、m、j 同用，或 c 与 y 同用：{arm}")
+    if any(k in kinds for k in "bhf") and "w" not in kinds:
+        raise ValueError(f"b、h、f 要配 w：{arm}")
     o = {"q_vel": None, "q_pos": None, "young": None, "solo": False, "nopose": False, "robust": False, "maneuver": False,
-         "known": False, "merge_r": None, "contact_v": None, "man_d2": None, "look": False}
+         "known": False, "merge_r": None, "contact_v": None, "man_d2": None, "look": False,
+         "ls_thr": None, "ls_contact": False, "ls_win": None, "ls_fuse": False}
     for t_ in toks:
         if t_[0] == "q":
             o["q_vel"] = int(t_[1:]) / 100
@@ -678,17 +685,47 @@ def fx_opts(arm):
             o["contact_v"] = int(t_[1:]) / 100
         elif t_[0] == "j":
             o["maneuver"], o["man_d2"] = True, float(int(t_[1:]))
+        elif t_[0] == "w":
+            o["ls_thr"] = float(int(t_[1:]))
+        elif t_[0] == "h":
+            o["ls_win"] = int(t_[1:])
         else:
-            o[{"n": "nopose", "r": "robust", "m": "maneuver", "k": "known", "s": "solo", "l": "look"}[t_]] = True
+            o[{"n": "nopose", "r": "robust", "m": "maneuver", "k": "known", "s": "solo", "l": "look", "b": "ls_contact", "f": "ls_fuse"}[t_]] = True
     if (o["q_vel"] is not None and not 0 < o["q_vel"] <= 1) or (o["merge_r"] is not None and not 0 < o["merge_r"] < 0.6) \
             or (o["q_pos"] is not None and not 0 <= o["q_pos"] <= 0.1) or (o["young"] is not None and not 1 <= o["young"] <= 30) \
-            or (o["contact_v"] is not None and not 0 < o["contact_v"] <= 1) or (o["man_d2"] is not None and not 1 <= o["man_d2"] <= 30):
-        raise ValueError(f"q、c 要在 (0, 1]、d 要在 (0, 0.6)、p 要在 [0, 0.1]、y、j 要在 [1, 30] 内：{arm}")
+            or (o["contact_v"] is not None and not 0 < o["contact_v"] <= 1) or (o["man_d2"] is not None and not 1 <= o["man_d2"] <= 30) \
+            or (o["ls_thr"] is not None and not 1 <= o["ls_thr"] <= 30) or (o["ls_win"] is not None and not 3 <= o["ls_win"] <= 60):
+        raise ValueError(f"q、c 要在 (0, 1]、d 要在 (0, 0.6)、p 要在 [0, 0.1]、y、j、w 要在 [1, 30]、h 要在 [3, 60] 内：{arm}")
     return o
 
 
+class LsBorn(int):
+    """第五轮 w：带编号 uid 的出生步。跟踪删、并时 born 随之重排，编号跟着走，对上 ls_seg 里这条跟踪的当前分段。"""
+
+
+def ls_line(seg, t, dt):
+    """seg：[(步, 位置 [2], σ²)]，至少 2 个点；按 p = c0 + v (步 − t) dt 做最小二乘（不加权，同第四轮上限列 ls）。
+    返回 (c0, v, c0 的每轴方差, v 的每轴方差)；方差按分段里 σ² 的均值算。"""
+    tau = (np.array([q[0] for q in seg], float) - t) * dt
+    A = np.stack([np.ones_like(tau), tau], 1)
+    coef = np.linalg.lstsq(A, np.stack([q[1] for q in seg]), rcond=None)[0]
+    tb, s2 = tau.mean(), float(np.mean([q[2] for q in seg]))
+    sxx = float(((tau - tb) ** 2).sum())
+    return coef[0], coef[1], s2 * (1.0 / len(tau) + tb ** 2 / sxx), s2 / sxx
+
+
+def ls_break(seg, t, q, s2, thr, dt):
+    """新检测 q（这一步 t，σ² = s2）离当前分段的直线太远就断段：d² = |q − ĉ|² /(s2 + ĉ 的方差) > thr；分段不到 2 个点不判。"""
+    if len(seg) < 2:
+        return False
+    c0, _, var, _ = ls_line(seg, t, dt)
+    r = np.asarray(q, float) - c0
+    return float(r @ r) / (s2 + var) > thr
+
+
 class TrackerFix(t11c2b.ManagedTracker):
-    """阶段 C1-d 第 2 步的修法候选：t11c2b.ManagedTracker 加 fx_opts 的选项；选项全关时与原样逐位相同。"""
+    """阶段 C1-d 第 2 步的修法候选：t11c2b.ManagedTracker 加 fx_opts 的选项；选项全关时与原样逐位相同。
+    第五轮 w 只改预报（predict）用的速度，滤波状态、关联与轨迹管理照旧，也不耗随机数。"""
 
     def __init__(self, model, pillars, rng, sigma_fn, region, opts):
         cfg = t10.FL.FilterConfig()
@@ -698,6 +735,10 @@ class TrackerFix(t11c2b.ManagedTracker):
             cfg = dataclasses.replace(cfg, q_pos=opts["q_pos"])
         super().__init__(model, pillars, rng, sigma_fn, region, cfg)
         self.opts = opts
+        if opts["ls_thr"] is not None and FEAT:
+            raise RuntimeError("w 与 FEAT 不同用：都给出生步挂编号")
+        self.ls_seg, self._ls_uid, self.ls_used = {}, 0, [0, 0]   # 第五轮 w：各跟踪的当前分段；预报里用拟合速度的次数、总次数
+        self._ls_now, self._ls_pc = [], None
 
     def _filter_model(self, base, q_vel):
         """滤波预测（只在 step 里用）：s 时每条跟踪单独推（不用盘盘项）；y 时年轻跟踪不加速度过程噪声，其余加 q_vel；
@@ -720,7 +761,77 @@ class TrackerFix(t11c2b.ManagedTracker):
             return P2, V2
         return f
 
+    def _contact_watch(self, inner):
+        """第五轮 b：只看不改。滤波预测前后各跟踪成员速度的均值变了 > CONTACT_DV，记为模型预测到这条跟踪接触。"""
+        def f(P, V, pillars):
+            out = inner(P, V, pillars)
+            self._ls_pc = np.linalg.norm(np.asarray(out[1]).mean(0) - np.asarray(V).mean(0), axis=-1) > CONTACT_DV
+            return out
+        return f
+
+    def _ls_after(self, z, a, uids):
+        """第五轮 w：super().step 之后、合并之前。uids 是这一步开始时各跟踪的编号（_update 的 k 按这个序号）。"""
+        t_now, thr, win, dt = self.t - 1, self.opts["ls_thr"], self.opts["ls_win"], W.DT
+        if self._ls_pc is not None:
+            for k in np.flatnonzero(self._ls_pc):
+                self.ls_seg[uids[k]] = []
+        used = set()
+        for k, q, s2 in self._ls_now:
+            rows = [r for r in range(len(z)) if r not in used and np.array_equal(z[r], q)]
+            if not rows:
+                raise RuntimeError("更新用的检测不在这一步的检测里")
+            used.add(rows[0])
+            seg = self.ls_seg[uids[k]]
+            if ls_break(seg, t_now, q, s2, thr, dt):
+                seg = []
+            seg = seg + [(t_now, q, s2)]
+            self.ls_seg[uids[k]] = [x for x in seg if x[0] > t_now - win] if win else seg
+        new = [k for k, b in enumerate(self.born) if type(b) is int]
+        free = [r for r in range(len(z)) if r not in used]
+        if len(new) != len(free):
+            raise RuntimeError(f"新跟踪 {len(new)} 条，没配上的检测 {len(free)} 个")
+        for k, r in zip(new, free):
+            b = LsBorn(self.born[k]); b.uid = self._ls_uid; self._ls_uid += 1
+            self.born[k] = b
+            self.ls_seg[b.uid] = [(t_now, z[r].copy(), self.sigma_fn(float(np.linalg.norm(z[r] - a))) ** 2)]
+
+    def forecast_v(self, ks):
+        """预报用的速度 [len(ks), 2] 与哪些用了拟合；不开 w 时就是成员速度的均值。
+        f：分段有 2 个点起，拟合速度（每轴方差 σ̄²/Sxx）与成员速度（成员协方差）按逆方差加权；不开 f 时要 LS_NMIN 个点、直接换。"""
+        v = self.V[:, ks].mean(0)
+        used = np.zeros(len(ks), bool)
+        if self.opts["ls_thr"] is None:
+            return v, used
+        t_now, fuse = self.t - 1, self.opts["ls_fuse"]
+        for i, k in enumerate(ks):
+            seg = self.ls_seg.get(self.born[k].uid, ())
+            if len(seg) >= (2 if fuse else LS_NMIN):
+                _, vl, _, var_v = ls_line(seg, t_now, W.DT)
+                if fuse:
+                    wf = np.linalg.inv(np.cov(self.V[:, k].T) + np.eye(2) * 1e-9)
+                    wl = np.eye(2) / var_v
+                    vl = np.linalg.solve(wf + wl, wf @ v[i] + wl @ vl)
+                v[i], used[i] = vl, True
+        return v, used
+
+    def predict(self, steps):
+        if self.opts["ls_thr"] is None:
+            return super().predict(steps)
+        ks = self.confirmed()
+        if not ks:
+            return np.zeros((steps, 0, 2))
+        v, used = self.forecast_v(ks)
+        self.ls_used[0] += int(used.sum()); self.ls_used[1] += len(ks)
+        p, v = self.P[:, ks].mean(0, keepdims=True), v[None]
+        out = []
+        for _ in range(steps):
+            p, v = self.model(p, v, self.pillars)[:2]
+            out.append(p[0])
+        return np.stack(out)
+
     def _update(self, k, q, sig):
+        if self.opts["ls_thr"] is not None:               # 第五轮 w：记下这一步谁用了哪个检测（σ 取放宽前的）
+            self._ls_now.append((k, np.asarray(q, float).copy(), float(sig) ** 2))
         if self.opts["robust"] or self.opts["maneuver"]:
             Hx = self.P[:, k]
             nu = q - Hx.mean(0)
@@ -733,19 +844,27 @@ class TrackerFix(t11c2b.ManagedTracker):
         super()._update(k, q, sig)
 
     def step(self, z, a, heading, shift=None):
+        ls = self.opts["ls_thr"] is not None
         if shift is not None and self.P.shape[1]:          # 已知修正平移：估计位姿被柱子、被挡修正跳了多少，跟踪跟着平移
             self.P = self.P + np.asarray(shift, float)
-        if self.opts["solo"] or self.opts["young"] is not None or self.opts["contact_v"] is not None:
-            model, cfg = self.model, self.cfg
-            self.model = self._filter_model(model, cfg.q_vel)
-            if self.opts["young"] is not None or self.opts["contact_v"] is not None:
-                self.cfg = dataclasses.replace(cfg, q_vel=0.0)    # 速度过程噪声改由 _filter_model 按年龄或快要接触加
-            try:
-                super().step(z, a, heading)
-            finally:
-                self.model, self.cfg = model, cfg
-        else:
+            if ls:                                        # 分段里的点也跟着平移
+                self.ls_seg = {u: [(t_, q + np.asarray(shift, float), s2) for t_, q, s2 in seg] for u, seg in self.ls_seg.items()}
+        if ls:
+            self._ls_now, self._ls_pc = [], None
+            uids = [b.uid for b in self.born]
+        model, cfg = self.model, self.cfg
+        try:
+            if self.opts["solo"] or self.opts["young"] is not None or self.opts["contact_v"] is not None:
+                self.model = self._filter_model(model, cfg.q_vel)
+                if self.opts["young"] is not None or self.opts["contact_v"] is not None:
+                    self.cfg = dataclasses.replace(cfg, q_vel=0.0)    # 速度过程噪声改由 _filter_model 按年龄或快要接触加
+            if ls and self.opts["ls_contact"]:
+                self.model = self._contact_watch(self.model)
             super().step(z, a, heading)
+        finally:
+            self.model, self.cfg = model, cfg
+        if ls:
+            self._ls_after(np.asarray(z, float).reshape(-1, 2), np.asarray(a, float), uids)
         if self.opts["merge_r"] is not None and self.P.shape[1] > 1:
             mu = self.P.mean(0)
             order = sorted(range(mu.shape[0]), key=lambda k: (not self.conf[k], -self.hits[k], self.born[k], k))
@@ -758,6 +877,9 @@ class TrackerFix(t11c2b.ManagedTracker):
                 self.P, self.V = self.P[:, keep], self.V[:, keep]
                 for name in ("last", "born", "hits", "conf", "miss"):
                     setattr(self, name, [getattr(self, name)[k] for k in keep])
+        if ls:                                            # 删掉、并掉的跟踪的分段不再留
+            live = {b.uid for b in self.born}
+            self.ls_seg = {u: seg for u, seg in self.ls_seg.items() if u in live}
 
 
 def forecast_err(mu, pred, ep, t, a_true, a_est):

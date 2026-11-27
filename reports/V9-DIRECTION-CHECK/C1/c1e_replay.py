@@ -27,6 +27,8 @@ reports/V9-DIRECTION-CHECK/BOARD.md「阶段 C1-d 第 2 步细化」。
   与它一对一配上（1.0 米内）的检测按匀速直线拟合；少于 3 个点时用跟踪器的速度；
 - lsp：同 ls，起点位置也换成拟合在这一步的位置；
 - 两列的速度误差记的是拟合速度（其余列记跟踪器的）；只读真值与录下的检测，不耗随机数。
+第五轮的候选 w…（BOARD「阶段 C1-d 第 2a 步第五轮」）：joint 列的速度误差记预报用的速度（TrackerFix.forecast_v，即自己分段的拟合，
+点不够时是滤波的）；另记 w_cover[名字] = [预报里用了拟合速度的跟踪·步, 已确认跟踪·步]。
 """
 from __future__ import annotations
 
@@ -120,6 +122,7 @@ def replay(E, streams, sel, model, sig_table, seed, log, variants=None):
     H = E.t10.H
     res = {}
     cover = [0, 0]                                   # ls 列：配上的跟踪里拟合点够的次数、总次数（只在 base 上记）
+    w_cover = {}                                     # 第五轮 w：预报里用了拟合速度的跟踪·步、已确认跟踪·步
     for name in variants:
         if tuple(DIAG) != tuple(E.REPLAY_DIAG):
             raise RuntimeError("诊断回放名单与 t11e2 不同")
@@ -127,6 +130,9 @@ def replay(E, streams, sel, model, sig_table, seed, log, variants=None):
         if opts and opts["look"]:
             raise ValueError(f"修法 l 改相机朝向，回放不闭合回路，不能回放：{name}")
         cols = ("joint", "matched", "tv", "ty", "ls", "lsp") if name == "base" else ("joint",)
+        lsv = bool(opts and opts["ls_thr"] is not None)
+        if lsv:
+            w_cover[name] = [0, 0]
         rows = {c: [] for c in cols}
         epc = {c: [] for c in cols}
         for (i, (ep, _s, _g)), st in zip(sel, streams):
@@ -174,7 +180,7 @@ def replay(E, streams, sel, model, sig_table, seed, log, variants=None):
                 conf = tracker.confirmed()
                 if not conf:
                     continue
-                mu, vmu = tracker.P[:, conf].mean(0), tracker.V[:, conf].mean(0)
+                mu, vmu = tracker.P[:, conf].mean(0), (tracker.forecast_v(conf)[0] if lsv else tracker.V[:, conf].mean(0))
                 vtrue = np.asarray(ep.steps[t].velocities, float)
 
                 def add(col, pairs, kmap, vel=None):
@@ -216,7 +222,10 @@ def replay(E, streams, sel, model, sig_table, seed, log, variants=None):
                     add(col, E.forecast_err(mu[kk], pred, ep, t, a_true, a_est), kk, vl)
             for c in cols:
                 epc[c].append(cnt[c])
+            if lsv:
+                w_cover[name][0] += tracker.ls_used[0]; w_cover[name][1] += tracker.ls_used[1]
         res[name] = {c: summarize(rows[c], epc[c], E.PM_THR) for c in cols}
         log(f"[s{seed} 回放 {name}] " + "；".join(
             f"{c} 偏离率 {v['miss_rate']:.4f}（{v['n']} 次）速度误差中位 {v['verr_median']:.3f}" for c, v in res[name].items() if v["n"]))
-    return {"variants": variants, "thr": E.PM_THR, "r": E.PM_R, "results": res, "episodes": [int(i) for i, _ in sel], "ls_cover": cover}
+    return {"variants": variants, "thr": E.PM_THR, "r": E.PM_R, "results": res, "episodes": [int(i) for i, _ in sel], "ls_cover": cover,
+            **({"w_cover": w_cover} if w_cover else {})}
