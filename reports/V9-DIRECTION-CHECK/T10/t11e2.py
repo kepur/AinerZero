@@ -9,6 +9,8 @@
 T11f 定位上限臂（只在 T11d-2 的回合上做诊断）：full_p50（配对上的视觉检测误差减半）、full_pstruct（配对上的换成真值 + 0.05）、
 full_detstruct（整个换成结构化检测），见 BOARD.md 的 T11f 细化。
 T11g-2（--gdir，带 _g 的臂）：检测换成盘心回归（T5/t11g），连通块仍由原检测器给出，σ(r) 在校准集上按 T11c-2b 的做法重拟合。
+阶段 C1-e（--bdir t11c1b-c1，只在 C1 的回合上）：连通块网络换成续训的 T11c-1b-c1，--gcdir 要是它的确认 t11c1b-c1-confirm；
+  回归网络、速度读出仍按 T11c-1b 的结构建（权重照各自目录），σ(r) 照原做法用新连通块网络在校准集上重拟合。
 开跑时先在 T11d-2 的前 20 个回合上用本文件抄写的 full 循环复现 T11d-2（种子 0），不一致就停。
 判据见 reports/V9-DIRECTION-CHECK/BOARD.md 的 T11e-2 细化。
 
@@ -1660,6 +1662,7 @@ def main() -> int:
     ap.add_argument("--v4dir", default=None, help="4 帧速度读出的目录（T5 下，T11e-1e），带 _v4 的臂用")
     ap.add_argument("--pdir", default=None, help="视觉柱子检测的目录（T5 下，放大计划 A3），带 _vp 的臂用")
     ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
+    ap.add_argument("--bdir", default=None, help="阶段 C1-e：连通块网络的目录（T5 下）；缺省是 T11c-1b")
     ap.add_argument("--freeze", type=Path, default=None, help="阶段 B final：冻结记录，核对不一致就不跑")
     ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2", "r3", "r4", "r5",
                                                      "b2-dev", "b2-final", "c1-explore", "c1-diag", "c1-fix", "c1-fix6"), default="t11e",
@@ -1739,8 +1742,10 @@ def main() -> int:
             raise RuntimeError("阶段 C1 不允许 --subset、--feat、--trace-arms、诊断开关")
         if args.audit and args.episodes_from == "c1-explore":
             raise RuntimeError("阶段 C1 只在 c1-diag、c1-fix 上允许 --audit")
-        if (args.gdir, args.gcdir, args.vdir, args.v4dir, args.pdir) != ("t11g-c1", "t11g-c1-confirm", "t11e1b", None, None):
-            raise RuntimeError("阶段 C1 用 C1-a 修好的检测器：--gdir t11g-c1、--gcdir t11g-c1-confirm、--vdir t11e1b（BOARD「阶段 C1-a 结果」）")
+        if (args.gdir, args.gcdir, args.vdir, args.v4dir, args.pdir, args.bdir) not in (
+                ("t11g-c1", "t11g-c1-confirm", "t11e1b", None, None, None), ("t11g-c1", "t11c1b-c1-confirm", "t11e1b", None, None, "t11c1b-c1")):
+            raise RuntimeError("阶段 C1 用 C1-a 修好的检测器：--gdir t11g-c1、--gcdir t11g-c1-confirm、--vdir t11e1b（BOARD「阶段 C1-a 结果」）；"
+                               "C1-e 换连通块网络时 --bdir t11c1b-c1、--gcdir t11c1b-c1-confirm（BOARD「阶段 C1-e 修复」）")
         if (args.samples, args.steps, args.n_train_self, args.n_cal) != (20000, 1500, 400, t5.N_EVAL):
             raise RuntimeError(f"阶段 C1 的训练与校准规模同阶段 B 重做：--samples 20000 --steps 1500 --n-train-self 400 --n-cal {t5.N_EVAL}")
         args.skip_repro = True                             # 动力学在 12 个盘的世界上训练，T11d-2 的复现不适用；6 个盘的一致性另行核对
@@ -1813,6 +1818,10 @@ def main() -> int:
         raise RuntimeError(f"{args.gcdir} 没有判为成立，按细化不跑 T11g-3 回路")
     if has_gc and any(r["gdir"] != args.gdir for r in gc_runs["runs"]):
         raise RuntimeError(f"{args.gcdir} 用的定位网络不是 {args.gdir}")
+    if args.bdir is not None and not (c1 and has_gc and all(r.get("bdir") == args.bdir for r in gc_runs["runs"])):
+        raise RuntimeError(f"--bdir 只在阶段 C1 的 _gc 臂上用，且 {args.gcdir} 确认的要是 {args.bdir}")
+    if args.bdir is None and has_gc and any(r.get("bdir") not in (None, "t11c1b") for r in gc_runs["runs"]):
+        raise RuntimeError(f"{args.gcdir} 确认的连通块网络不是 T11c-1b，要给 --bdir")
     has_vp = any("_vp" in a or "_kf" in a for a in arms)        # _kf（A3-f）也用视觉柱子
     if has_vp and not args.pdir:
         raise RuntimeError("带 _vp 的臂要给 --pdir")
@@ -1861,6 +1870,13 @@ def main() -> int:
         ck = HERE.parent / "T5" / "t11c1b" / "ckpt" / f"detb-s{seed}.safetensors"
         vck = HERE.parent / "T5" / args.vdir / "ckpt" / f"detv-s{seed}.safetensors"
         pnet = t11c1b.make_net(seed); pnet.load_weights(str(ck))
+        bsha = None
+        if args.bdir is not None:                        # 阶段 C1-e：连通块网络换成续训的（只换 pnet；回归、速度读出照旧按 ck 建）
+            bck = HERE.parent / "T5" / args.bdir / "ckpt" / f"detb-s{seed}.safetensors"
+            bsha = hashlib.sha256(bck.read_bytes()).hexdigest()
+            if bsha != next(r for r in gc_runs["runs"] if r["seed"] == seed)["bnet_sha256"]:
+                raise RuntimeError(f"{args.bdir} detb-s{seed} 与 {args.gcdir} 确认的哈希不一致")
+            pnet = t11c1b.make_net(seed); pnet.load_weights(str(bck))
         vrow = next(r for r in v_runs["runs"] if r["seed"] == seed)
         if vrow.get("head") == 9:                         # T11e-1c：带不确定性通道，读数按它加权
             import t11e1c as C
@@ -1915,6 +1931,8 @@ def main() -> int:
                "vdir": args.vdir, "scales": sc_,
                "sigma_table": {"centers": sc.tolist(), "sigma": ss.tolist(), "n_pairs": n_pairs},
                "sigma_v_table": vrow["sigma_v"]}
+        if bsha is not None:
+            row |= {"bdir": args.bdir, "bnet_sha256": bsha}
         if gpack:
             row |= {"gdir": args.gdir, "gnet_sha256": grow["gnet_sha256"],
                     "sigma_g_table": {"centers": gsc.tolist(), "sigma": gss.tolist(), "n_pairs": gn}}
