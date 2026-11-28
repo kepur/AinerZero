@@ -1,0 +1,514 @@
+===== PREREG gates =====
+记：
+- M = full_gc_bc_at30_lk180_w15，一台 90° 相机，阶段 B 重做的主臂；
+- MC = M_c180，两台相机，柱子观测仍是结构化的；
+- MCV = M_c180_vpn，两台相机，视觉柱子，去掉结构化柱子观测。
+
+**H 的定义：** 3 米内的真盘步里，被已确认、年龄 ≥ 3 步的跟踪覆盖着的占比。分子分母都按三个种子、全部回合的步数合起来算，即 Σ 覆盖步 ÷ Σ 3 米内真盘步。
+
+| 编号 | 主张 | 门 |
+|---|---|---|
+| G1 | 新回合上任务可做 | oracle 成功率 ≥ 0.90 |
+| G2 | 180° 让近处的盘有速度历史（K3） | H(MC) − H(M) ≥ 0.10 |
+| G3 | 两台相机不伤成功率 | MC − M ≥ −0.02（成功数之差 ÷ 900） |
+| G4 | 视觉柱子能替掉结构化柱子观测 | MCV / MC ≥ 0.95（成功数之比），且比值的 95% 区间下界 ≥ 0.90 |
+
+- **MCV 部署时不用的真值：** 真值位姿、已知柱子地图、模拟器训练的动力学标签、结构化的盘检测、结构化柱子观测。仍保留的见 §3。
+- **只报告、不设门：**
+  - **成功率之差（点估计、区间、配对）：**
+    - MCV − MC、M_vpn − M、MCV − M；
+    - struct180m_lk180_w15 − struct90m_lk180_w15；
+    - MC − struct180m_lk180_w15、M − struct90m_lk180_w15；
+  - **H：** 各臂的 H 与区间，G2 的区间，struct180m − struct90m 的 H 差；
+  - **比值：** 各臂 / oracle，MC / struct180m；
+  - **各臂明细：**
+    - 撞上与超时的回合数；
+    - 撞上时撞的盘前一步没在跟踪的次数；
+    - 近处速度误差，按轨迹年龄分；
+    - 位姿误差，每回合位姿修正数；
+    - 地图柱心误差，假柱子与漏掉的柱子；
+    - 被挡检测的检出与误报；
+    - 单帧检测误差；
+    - 转头的步占比、相机没转到想看的朝向的步占比；
+  - **接缝（两台相机的臂）：**
+    - 每步跨相机合并了几个盘；
+    - 3 米内单帧检测误差，方位 |b| < 10° 与其余分开报。
+- **结论怎么写：**
+  - 每条门单独报「过 / 不过」。不过的照实写，不改门、不换指标、不加种子；
+  - 四条都过，也只说「两台 90° 相机拼成 180° 视野、并用视觉柱子换掉结构化柱子观测，在这个小世界里得到确认性支持」。不说相机配置现实，不说架构被证明正确；
+  - G4 的点值过了而下界不过时，写「点值达到 0.95 倍，但不能排除损失超过一成」，按不过算；
+  - 有门不过，按方向验证板规矩 5 走修复循环，报告用户再定。
+===== PREREG arms range =====
+- **回合：**
+  - **final：** `dirchk-c3-final`，300 个回合，6 个盘，起终点随机数 [20261140, i]。只在 `--freeze` 核对一致后才生成；
+  - 命名空间与随机数都没用过：开稿时在 `reports/V9-DIRECTION-CHECK` 与 `src` 下 grep 过，只有 t11e2 本身。
+- **臂（SAFE 都是 0.85，主动去看 L = 180、每步最多转 15°）：**
+  - **oracle：** 完美假臂，用真值未来位置、真位姿、已知地图；
+  - **struct90m_lk180_w15：** 结构化盘检测，90°、5 米，参照；
+  - **struct180m_lk180_w15：** 结构化盘检测，180°、5 米，参照；
+  - **M：** 一台 90° 相机，结构化柱子观测（180°、7 米）；
+  - **MC：** 两台相机，柱子观测仍是结构化的；
+  - **M_vpn：** 一台 90° 相机，视觉柱子（只报告）；
+  - **MCV：** 两台相机，视觉柱子，去掉结构化柱子观测。
+- **两台相机（`_c180`）：**
+  - 每台用自己的前一帧作两帧输入，检测按各自的朝向换到云台系；
+  - 跨相机去重：盘相距 < 0.45 米取平均，柱子相距 < 1.0 米按 patch 数加权，都按匈牙利配对；
+  - 跟踪器的可靠区是 180°、5 米；视觉柱子「该看到没看到」也按 180° 算。
+- **t11e2 的守卫**（都在生成回合之前）：
+  - `c3-explore`、`c3-final` 只许跑上面七个臂、不许重复；
+  - 不许 `--subset`、`--feat`、`--trace-arms`、`--stream`、`--skip-repro` 和诊断开关；
+  - 读出目录固定为 `--gdir t11g-c1 --gcdir t11c1b-c1-confirm --vdir t11e1b --pdir a3b --bdir t11c1b-c1`，不用 `--v4dir`；
+  - 训练与校准规模固定为 `--samples 20000 --steps 1500 --n-train-self 400 --n-cal 20`，6 个盘；
+  - `c3-final` 另外不许 `--audit`，要齐七个臂、300 个回合、种子 0,1,2，并带 `--freeze`，经 `c3_freeze.check` 核对一致；
+  - 带 `_c180` 的臂与 180° 结构化参照只许在这两个分区上跑。
+- **命令行：**
+  - **final：** `caffeinate -i -s bash reports/V9-DIRECTION-CHECK/C3R/run_c3r.sh`，七个臂，`--episodes-from c3-final --episodes 300 --seeds 0,1,2 --freeze reports/V9-DIRECTION-CHECK/C3R/FREEZE.json`；
+  - **分析：** `.venv/bin/python reports/V9-DIRECTION-CHECK/C3R/judge_c3.py --results reports/V9-DIRECTION-CHECK/C3R/final/results.json --expect c3-final --out reports/V9-DIRECTION-CHECK/C3R/final/verdict.json`。由 `run_c3r.sh` 在跑完、再核对一次冻结后调用。
+===== PREREG G4 disclosure =====
+# 放大计划阶段 C3：视野 180° 的登记确认段（C3R）预登记（草稿 r0）
+
+- **状态：** r0，2026-11-28 起草，作者是一级 claude。门、臂、回合和预算在 final 之前定；冻结前送非作者复核，复核过了才冻结。
+- **用户决定（2026-11-28）：**
+  1. C1 收口后先做 C3（选「先做 C3」）；
+  2. C3 小检查四条都过之后，按事先写的读法写这份预登记；
+  3. **第 4 条门怎么写：** 选「点值加 0.90 下界」：比值 ≥ 0.95，且比值的 95% 区间下界 ≥ 0.90；配对胜负只报告。
+- **这次和小检查的关系：**
+  - 小检查（BOARD「阶段 C3 小检查结果」，`C3/c3/`，`dirchk-c3-explore`）是探索，不算证据。这次在新命名空间 `dirchk-c3-final` 上重新跑，不重读、不合并探索的回合；
+  - 第 1–3 条门与门槛就是小检查开跑前写下的判据，原样搬来；
+  - 第 4 条的点值门 0.95 同小检查。区间下界 0.90 是小检查读完之后才加的，由用户在三个写法里选定：A 点值加 0.90 下界、B 下界本身 ≥ 0.95、C 先修视觉柱子再登记。这里如实写明：选的时候已经看过探索数字。按探索回合重抽样估，A 约 93% 能过，B 约 39%。这个估计是把探索结果当成真实情况算的，偏乐观；
+  - 小检查没有单独的 dev 段。探索 100 个回合 × 3 个种子跑的就是这次的七个臂、读出与规模，耗时与可行性按它实测（§5、§6），所以不再另设 dev 分区。
+- **依据（只用来定设计，不算证据；`dirchk-c3-explore` 100 个回合 × 3 个种子）：**
+  - oracle 1.000；
+  - H：M 0.469，M_c180 0.677，差 +0.208；
+  - 成功率：M 0.920，M_c180 0.957（+0.037 [+0.003, +0.073]，配对 17 比 6），M_c180_vpn 0.927；
+  - M_c180_vpn / M_c180 = 0.969，比值的区间约 [0.929, 1.004]。
+- **代码复核：** t11e2 及其导入文件从 B-I2R2 冻结（2cbd0389）以来的改动没有经过非作者复核：
+  - C1 的盘数参数与模式、C1-e 的连通块网络换用（`--bdir`）、C1-d 的修法臂与检测流回放；
+  - C3 的两台相机、跨相机去重、被挡检验抽成函数并接上视觉柱子、180° 结构化参照；
+  - 这次新加的 `c3-final` 分区、守卫与逐回合 H 计数。
+
+===== judge thresholds and gates =====
+N_BOOT, BOOT_SEED = 4000, 0
+DC = Path(__file__).resolve().parents[1]
+M = "full_gc_bc_at30_lk180_w15"
+MC, MV, MCV = M + "_c180", M + "_vpn", M + "_c180_vpn"
+REF90, REF180 = "struct90m_lk180_w15", "struct180m_lk180_w15"
+ARMS = ("oracle", REF90, REF180, M, MC, MV, MCV)
+TRACKED = ARMS[1:]                                          # 有跟踪器的臂（oracle 没有）
+READOUT = {"gdir": "t11g-c1", "gcdir": "t11c1b-c1-confirm", "vdir": "t11e1b", "v4dir": "None", "pdir": "a3b", "bdir": "t11c1b-c1"}
+EXPECT = {"c3-final": 300, "c3-explore": 100}                # 回合数；种子都是 0、1、2
+T_VALID, T_K3, T_HARM, T_PIL, T_PIL_LO = Fraction(9, 10), Fraction(1, 10), Fraction(-2, 100), Fraction(95, 100), 0.90
+def judge(res: dict, expect: str) -> dict:
+    runs, n_ep = check_inputs(res, expect)
+    S = {x: succ_matrix(runs, x) for x in ARMS}
+    Hm = {x: h_matrix(runs, x) for x in TRACKED}
+    N = 3 * n_ep
+    cnt = {x: int(S[x].sum()) for x in ARMS}
+    hq = {x: Fraction(int(Hm[x][..., 1].sum()), max(int(Hm[x][..., 0].sum()), 1)) for x in TRACKED}
+    for x in TRACKED:                                     # 逐回合计数要与臂的合计一致
+        if (int(Hm[x][..., 0].sum()), int(Hm[x][..., 1].sum())) != (sum(r[x]["near_n"] for r in runs), sum(r[x]["trk_aged_n"] for r in runs)):
+            raise RuntimeError(f"{x} 的逐回合 H 计数与合计不一致")
+
+    def dsucc(a, b):
+        return {"a": a, "b": b, "value": float(Fraction(cnt[a] - cnt[b], N)), "ci": boot(lambda m: m[a].mean() - m[b].mean(), S, n_ep),
+                "paired": paired(runs, a, b)}
+    g = {}
+    g["G1_valid"] = {"value": float(Fraction(cnt["oracle"], N)), "threshold": float(T_VALID), "pass": Fraction(cnt["oracle"], N) >= T_VALID}
+    k3 = hq[MC] - hq[M]
+    g["G2_k3_cover"] = {"value": float(k3), "H_MC": float(hq[MC]), "H_M": float(hq[M]), "threshold": float(T_K3), "pass": k3 >= T_K3,
+                        "ci": boot(lambda m: h_of(m[MC]) - h_of(m[M]), {MC: Hm[MC], M: Hm[M]}, n_ep)}
+    harm = Fraction(cnt[MC] - cnt[M], N)
+    g["G3_no_harm"] = dsucc(MC, M) | {"threshold": float(T_HARM), "pass": harm >= T_HARM}
+    ratio = Fraction(cnt[MCV], max(cnt[MC], 1))
+    ci4 = boot(lambda m: m[MCV].mean() / max(m[MC].mean(), 1e-12), S, n_ep)
+    g["G4_pillars"] = {"value": float(ratio), "ci": ci4, "paired": paired(runs, MCV, MC), "threshold": float(T_PIL),
+                       "threshold_ci_lo": T_PIL_LO, "pass": ratio >= T_PIL and ci4[0] >= T_PIL_LO}
+    for x in g.values():
+        x["pass"] = bool(x["pass"])
+    v = {"expect": expect, "n_seeds": 3, "n_episodes": n_ep, "counts": cnt, "success": {x: cnt[x] / N for x in ARMS},
+         "gates": g, "pass": all(x["pass"] for x in g.values()), "report": {},
+         "repro_t11d2_full_first20": [r.get("repro_t11d2_full_first20") for r in runs]}
+    rp = v["report"]
+    for key, a, b in (("mcv_minus_mc", MCV, MC), ("mv_minus_m", MV, M), ("mcv_minus_m", MCV, M),
+                      ("ref180_minus_ref90", REF180, REF90), ("mc_minus_ref180", MC, REF180), ("m_minus_ref90", M, REF90)):
+        rp[key] = dsucc(a, b)
+    rp["H"] = {x: {"value": float(hq[x]), "ci": boot(lambda m, x=x: h_of(m[x]), {x: Hm[x]}, n_ep)} for x in TRACKED}
+    rp["H_ref180_minus_ref90"] = {"value": float(hq[REF180] - hq[REF90]),
+                                  "ci": boot(lambda m: h_of(m[REF180]) - h_of(m[REF90]), {REF180: Hm[REF180], REF90: Hm[REF90]}, n_ep)}
+    rp["over_oracle"] = {x: cnt[x] / max(cnt["oracle"], 1) for x in ARMS[1:]}
+===== c3 guards =====
+    if any("_c180" in a or a.startswith("struct180m") for a in arms) and args.episodes_from not in C3_MODES:
+        raise RuntimeError("两台相机与 180° 结构化参照只在 c3-explore、c3-final 上跑（BOARD「阶段 C3 细化」）")
+    if args.episodes_from in C3_MODES:                     # 阶段 C3：守卫在生成回合之前
+        if len(set(arms)) != len(arms) or set(arms) - set(C3_ARMS):
+            raise RuntimeError(f"{args.episodes_from} 只跑板上写的臂：" + ",".join(C3_ARMS))
+        if args.subset or args.feat or args.trace_arms or args.stream or args.diagnostic_allow_unpassed_readout or args.skip_repro:
+            raise RuntimeError(f"{args.episodes_from} 不允许 --subset、--feat、--trace-arms、--stream、诊断开关、--skip-repro")
+        if (args.gdir, args.gcdir, args.vdir, args.v4dir, args.pdir, args.bdir) != C3_READOUT:
+            raise RuntimeError(f"{args.episodes_from} 的读出固定为 --gdir t11g-c1 --gcdir t11c1b-c1-confirm --vdir t11e1b --pdir a3b --bdir t11c1b-c1"
+                               "（BOARD「阶段 C3 细化」）")
+        if (args.samples, args.steps, args.n_train_self, args.n_cal, args.n_disks) != (20000, 1500, 400, t5.N_EVAL, 6):
+            raise RuntimeError(f"{args.episodes_from} 的训练与校准规模同阶段 B 重做：--samples 20000 --steps 1500 --n-train-self 400 "
+                               f"--n-cal {t5.N_EVAL}，6 个盘")
+        if args.episodes_from == "c3-final":               # 登记段（C3R/PREREG.md）：先核对冻结，再生成 final 回合
+            if args.audit:
+                raise RuntimeError("c3-final 不允许 --audit")
+            if set(arms) != set(C3_ARMS) or args.episodes != 300 or args.seeds != "0,1,2":
+                raise RuntimeError("c3-final 要齐七个登记的臂、300 个回合、种子 0,1,2")
+            if args.freeze is None:
+                raise RuntimeError("c3-final 只能带 --freeze 跑")
+            sys.path.insert(0, str(HERE.parent / "C3R"))
+            import c3_freeze
+            bad = c3_freeze.check(args.freeze if args.freeze.is_absolute() else t10.ROOT / args.freeze)
+            if bad:
+                raise RuntimeError("冻结不一致：" + "；".join(bad))
+            log("[冻结] 一致")
+===== episodes line =====
+    episodes = [setup(i) for i in range(args.episodes)]
+===== needs_gate / bdir / has_vp =====
+    needs_gate = any("_v" in a.replace("_vp", "") for a in arms)                 # T11f 的定位上限臂不用速度读出
+    if needs_gate and not gate_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError(f"{gate_dir} 没有判为成立，按细化不跑 T11e-2")
+    mode4 = (v4_runs.get("verdict", {}).get("adopted") or "v3") if v4_runs else None
+    has_g = any("_g" in a for a in arms)
+    if has_g and not args.gdir:
+        raise RuntimeError("带 _g 的臂要给 --gdir")
+    g_runs = json.loads((HERE.parent / "T5" / args.gdir / "results.json").read_text()) if has_g else None
+    if has_g and not g_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError(f"{args.gdir} 没有判为成立，按细化不跑 T11g-2")
+    has_gc = any("_gc" in a for a in arms)
+    gc_runs = json.loads((HERE.parent / "T5" / args.gcdir / "results.json").read_text()) if has_gc else None
+    if has_gc and not gc_runs.get("verdict", {}).get("pass") and not args.diagnostic_allow_unpassed_readout:
+        raise RuntimeError(f"{args.gcdir} 没有判为成立，按细化不跑 T11g-3 回路")
+    if has_gc and any(r["gdir"] != args.gdir for r in gc_runs["runs"]):
+        raise RuntimeError(f"{args.gcdir} 用的定位网络不是 {args.gdir}")
+    if args.bdir is not None and not ((c1 or args.episodes_from in ("c1-fix6",) + C3_MODES) and has_gc
+                                      and all(r.get("bdir") == args.bdir for r in gc_runs["runs"])):
+        raise RuntimeError(f"--bdir 只在阶段 C1（含 c1-fix6）与 C3 的 _gc 臂上用，且 {args.gcdir} 确认的要是 {args.bdir}")
+    if args.bdir is None and has_gc and any(r.get("bdir") not in (None, "t11c1b") for r in gc_runs["runs"]):
+        raise RuntimeError(f"{args.gcdir} 确认的连通块网络不是 T11c-1b，要给 --bdir")
+    has_vp = any("_vp" in a or "_kf" in a for a in arms)        # _kf（A3-f）也用视觉柱子
+    if has_vp and not args.pdir:
+        raise RuntimeError("带 _vp 的臂要给 --pdir")
+===== bdir load and pillar base =====
+        ck = HERE.parent / "T5" / "t11c1b" / "ckpt" / f"detb-s{seed}.safetensors"
+        vck = HERE.parent / "T5" / args.vdir / "ckpt" / f"detv-s{seed}.safetensors"
+        pnet = t11c1b.make_net(seed); pnet.load_weights(str(ck))
+        pnet0 = pnet                                     # T11d-2 复现只核对抄写的循环，用原连通块网络
+        bsha = None
+        if args.bdir is not None:                        # 阶段 C1-e：连通块网络换成续训的（只换 pnet；回归、速度读出照旧按 ck 建）
+            bck = HERE.parent / "T5" / args.bdir / "ckpt" / f"detb-s{seed}.safetensors"
+            bsha = hashlib.sha256(bck.read_bytes()).hexdigest()
+            if bsha != next(r for r in gc_runs["runs"] if r["seed"] == seed)["bnet_sha256"]:
+                raise RuntimeError(f"{args.bdir} detb-s{seed} 与 {args.gcdir} 确认的哈希不一致")
+            pnet = t11c1b.make_net(seed); pnet.load_weights(str(bck))
+        vrow = next(r for r in v_runs["runs"] if r["seed"] == seed)
+        if vrow.get("head") == 9:                         # T11e-1c：带不确定性通道，读数按它加权
+            import t11e1c as C
+            vnet = C.make_vnet9(seed, ck); vnet.load_weights(str(vck))
+            E.readout = C.readout9
+        else:
+            vnet = E.make_vnet(seed, ck); vnet.load_weights(str(vck))
+        cal = next(r["calibration"] for r in cal_runs if r["seed"] == seed)
+        calib = (np.array(cal["centers"]), np.array(cal["offsets"]))
+        sc, ss, n_pairs = t11c2b.fit_sigma(pnet, calib, (fr, ag, ps, vs))
+        sc_ = vrow.get("scales", {"dr": 0.05, "db": 0.03})       # T11e-1 的缩放是 0.05 / 0.03，T11e-1b 记在结果里
+        E.DR_SCALE, E.DB_SCALE = sc_["dr"], sc_["db"]
+        if hashlib.sha256(vck.read_bytes()).hexdigest() != vrow["vnet_sha256"]:
+            raise RuntimeError(f"detv-s{seed} 与 {args.vdir} 登记的哈希不一致")
+        sv_table = (np.array(vrow["sigma_v"]["centers"]), np.array(vrow["sigma_v"]["sigma"]))
+        gpack = None
+        if g_runs:
+            grow = next(r for r in g_runs["runs"] if r["seed"] == seed)
+            gck = HERE.parent / "T5" / args.gdir / "ckpt" / f"detg-s{seed}.safetensors"
+            if hashlib.sha256(gck.read_bytes()).hexdigest() != grow["gnet_sha256"]:
+                raise RuntimeError(f"detg-s{seed} 与 {args.gdir} 登记的哈希不一致")
+            if grow["detector_sha256"] != hashlib.sha256(ck.read_bytes()).hexdigest():
+                raise RuntimeError(f"{args.gdir} 的连通块检测器不是 detb-s{seed}")
+            gnet = TG.load_gnet(seed, ck, gck)
+            gsc, gss, gn = fit_sigma_g(pnet, gnet, grow["calibration"]["G"], (fr, ag, ps, vs))
+            gpack = {"net": gnet, "cal": grow["calibration"]["G"], "sig": {"mean": (gsc, gss)}}
+            if has_gc:
+                csc, css, cn = fit_sigma_g(pnet, gnet, grow["calibration"]["G"], (fr, ag, ps, vs), TG3.raw_Gc)
+                gpack["sig"]["cluster"] = (csc, css)
+            if has_vp:
+                prow = next(r for r in p_runs["runs"] if r["seed"] == seed)
+                pck = HERE.parent / "T5" / prow.get("ckpt_dir", args.pdir) / "ckpt" / f"detp-s{seed}.safetensors"
+                if hashlib.sha256(pck.read_bytes()).hexdigest() != prow["pnet_sha256"]:
+                    raise RuntimeError(f"detp-s{seed} 与 {args.pdir} 登记的哈希不一致")
+                if args.episodes_from in C3_MODES:         # 阶段 C3：柱子网络与盘的检测链分开，按它自己登记的起点建（权重全部来自 pck）
+                    pgck = HERE.parent / "T5" / prow["gdir"] / "ckpt" / f"detg-s{seed}.safetensors"
+                    if hashlib.sha256(pgck.read_bytes()).hexdigest() != prow["gnet_sha256"]:
+                        raise RuntimeError(f"{args.pdir} 的起点 {prow['gdir']} detg-s{seed} 与登记的哈希不一致")
+                    if prow["detector_sha256"] != hashlib.sha256(ck.read_bytes()).hexdigest():
+                        raise RuntimeError(f"{args.pdir} 的连通块检测器不是 detb-s{seed}")
+                    gpack["pilnet"] = A3.load_pilnet(seed, ck, pgck, pck)
+                else:
+                    if prow["gnet_sha256"] != grow["gnet_sha256"]:
+                        raise RuntimeError(f"{args.pdir} 的起点不是 {args.gdir} 的 detg-s{seed}")
+                    gpack["pilnet"] = A3.load_pilnet(seed, ck, gck, pck)
+                gpack["sig_p"] = (np.array(prow["sigma_p"]["centers"]), np.array(prow["sigma_p"]["sigma"]))
+===== arm dispatch =====
+                if arm == "oracle":                        # 完美假臂：真值未来位置、真位姿、已知地图（T10 的 oracle）
+                    res = [(o["outcome"], {"near": 0, "trk": [], "cf": []}, None)
+                           for o in (t10.run_episode("oracle", ep, s, g, m_self, np.random.default_rng([seed, i, 14]))
+                                     for i, (ep, s, g) in sel)]
+                elif arm == "struct90m" or re.fullmatch(r"struct(90|180)m_lk\d+(_w\d+)?", arm):   # 修复 R7：struct90m_lk{L} 只作参照；R7-b：_w{w}；阶段 C3：struct180m
+                    cfm = {"learned": m_sim, "prior": Mo.bounce}
+                    mm = re.fullmatch(r"struct(90|180)m(?:_lk(\d+))?(?:_w(\d+))?", arm)
+                    lk_s = math.radians(int(mm.group(2))) if mm.group(2) else None
+                    w_s = math.radians(int(mm.group(3))) if mm.group(3) else None
+                    if lk_s is not None and lk_s > math.pi + 1e-9:
+                        raise ValueError("_lk 的 L 要在 [0, 180] 内")
+                    if w_s is not None and not (1 <= int(mm.group(3)) <= 180):
+                        raise ValueError("_w 的 w 要在 [1, 180] 内")
+                    res = [run_struct(ep, s, g, m_sim, np.random.default_rng([seed, i, 12]), cfm, lk_s, w_s, mm.group(1) == "180")
+                           for i, (ep, s, g) in sel]
+                else:
+                    model = Mo.bounce if arm.endswith("_prior") else (m_sim if "_ms" in arm else m_self)   # _ms：修复 R1
+                    if arm.endswith("_phys"):                # 阶段 C1：真实物理上限臂
+                        if not c1:
+                            raise ValueError("_phys 只在阶段 C1 用")
+                        model = Mo.true_physics
+                    cfm = {"learned": m_self, "prior": Mo.bounce} if arm in CF_ARMS else None
+                    if c1 and arm == B2_MAIN:                # 阶段 C1：主臂另记三个模型的回路内反事实（不耗随机数）
+                        cfm = {"learned": m_self, "prior": Mo.bounce, "phys": Mo.true_physics}
+                    eqa = "_eq" in arm                       # 修复 R1-c：主随机数流同 struct90m，执行噪声另用一条
+                    if mrs and eqa:
+                        raise ValueError("_rs 不与 _eq 同用")
+                    res = [run_full(arm, ep, s, g, model, pnet, vnet,
+                                    np.random.default_rng([seed, i, 13, int(mrs.group(1))] if mrs else [seed, i, 12 if eqa else 13]), calib,
+                                    (sc, ss), sv_table, cfm, v4, gpack,
+                                    np.random.default_rng([seed, i, 15]) if eqa else None) for i, (ep, s, g) in sel]
+===== blocked_update =====
+def blocked_update(pairs, a_est, P, last_cmd, pi_):
+    """修复 R4 的被挡检验（阶段 C3 抽成函数，结构化与视觉柱子共用，算式与次序照原样）。
+    pairs：[(地图柱心, 相对位移 rel, 方差)]，按观测次序。返回 (a_est, P, p0, 记录 [p0, 配对数, |cmd|, |新息|, √S1, 对数似然比, 先验])，
+    没有配对时返回 None。"""
+    ao, iv, n_a = np.zeros(2), 0.0, 0
+    for m_xy, rel, rv in pairs:
+        ao += (np.array(m_xy) - rel) / rv; iv += 1.0 / rv; n_a += 1
+    if not iv > 0:
+        return None
+    a_bar, Rb = ao / iv, 1.0 / iv
+    P0 = max(P - t11a.MOTION_SIGMA ** 2, 0.0)
+    S1, S0 = P + Rb, P0 + Rb
+    d1, d0 = float(np.sum((a_bar - a_est) ** 2)), float(np.sum((a_bar - (a_est - last_cmd)) ** 2))
+    llr = (-d0 / (2 * S0) - math.log(S0)) - (-d1 / (2 * S1) - math.log(S1))   # 对数似然比：被挡对走了（二维各向同性）
+    lo = math.log(pi_ / (1 - pi_)) + llr
+    p0 = 1.0 / (1.0 + math.exp(-lo)) if lo > -700 else 0.0
+    c2 = float(np.sum(last_cmd ** 2))
+    a_est = a_est - p0 * last_cmd
+    P = (1 - p0) * P + p0 * P0 + p0 * (1 - p0) * c2 / 2   # 两个假设合成一个高斯，每轴方差
+    return a_est, P, p0, [p0, n_a, math.sqrt(c2), math.sqrt(d1), math.sqrt(S1), llr, pi_]
+===== vpn blocked pairs and half_v =====
+    vpnf = "_vpnf" in arm                                 # 放大计划 A3-e
+    vpn = "_vpn" in arm                                   # 放大计划 A3-d（_vpnf 也算）
+    vpm = "_vpm" in arm or vpn                            # 放大计划 A3-c：视觉柱子加待定、细化、限距
+    rig = "_c180" in arm                                  # 阶段 C3：云台上两台相机，180°
+    half_v = math.pi / 2 if rig else math.pi / 4          # 视觉柱子「该看到没看到」的半视野
+    if rig and not ("_gc" in arm and not vel and not kf and not (vp and not vpn)):
+        raise ValueError("_c180 只接在 _gc 臂上，不与速度读出、_kf 同用；视觉柱子只接 _vpn")
+    if (mp or bd_pi is not None) and (vp or kf) and not (bd_pi is not None and not mp and vpn and not kf):
+        raise ValueError("_mp 只用于结构化柱子观测；_bd、_bc 与视觉柱子同用只接 _vpn（阶段 C3）")
+        elif vp:
+            discs_cam, pil_cam = det.observe(a_true, heading, truth, true_pil)
+            ch, sh = math.cos(heading), math.sin(heading)
+            if bd_pi is not None and last_cmd is not None:   # 阶段 C3：视觉柱子的被挡检验，观测噪声 σ_p(r)，只和转正的柱子配对
+                pairs = []
+                for cen, rad, _ in pil_cam:
+                    rng_ = math.hypot(*cen)
+                    if rng_ > POSE_RANGE:
+                        continue
+                    rel = np.array([cen[0] * ch - cen[1] * sh, cen[0] * sh + cen[1] * ch])
+                    guess = a_est + rel
+                    conf_ = [m for m in est_map if m[5]]
+                    m = min(conf_, key=lambda m: np.hypot(*(np.array(m[:2]) - guess)), default=None)
+                    if m is not None and np.hypot(*(np.array(m[:2]) - guess)) < t11a.ASSOC:
+                        pairs.append((m[:2], rel, sp_fn(rng_) ** 2 + m[3]))
+                got = blocked_update(pairs, a_est, P, last_cmd, last_pi if bc else bd_pi)
+            if vpn:                                          # A3-d：该看到没看到才算漏看
+                for m in est_map:
+                    if m[5] or m[6] == t:
+                        continue
+                    d_ = np.array(m[:2]) - a_est
+                    ang_ = abs(E.wrap(math.atan2(d_[1], d_[0]) - heading))
+                    if ang_ <= half_v and np.hypot(*d_) <= POSE_RANGE:   # 阶段 C3：两台相机时 half_v = 90°
+                        m[7] += 1
+                est_map[:] = [m for m in est_map if m[5] or m[7] < MISS_P]
+        else:
+            used_map = [m for m in est_map if m[5]] if vpm and "_vpnp" not in arm else est_map   # _vpnp：待定的也进规划
+===== rot / merge / rig =====
+RIG_OFFS = (math.pi / 4, -math.pi / 4)
+RIG_REGION = (math.pi / 2, 5.0)                        # 跟踪器可靠区：180°、5 米（一台相机是 t11c2b.REGION["vism"]）
+MERGE_DISC, MERGE_PIL = 0.45, 1.0
+SEAM_B = math.radians(10)                              # 只记录：接缝两侧 10° 内的检测另报误差
+def _rot(v, c, s):
+    return (float(v[0]) * c - float(v[1]) * s, float(v[0]) * s + float(v[1]) * c)
+
+
+def merge_cross(a, b, r_max, key, combine):
+    """阶段 C3：两台相机的检测按 key 的位置一一配对（匈牙利，≤ r_max）后用 combine 合成；返回 (合成后的列表, 合成了几对)。
+    没配上的原样保留，先 a 后 b。"""
+    if not a or not b:
+        return list(a) + list(b), 0
+    pa, pb = np.array([key(x) for x in a], float), np.array([key(x) for x in b], float)
+    d = np.linalg.norm(pa[:, None, :] - pb[None], axis=-1)
+    pairs = [(r, c) for r, c in hungarian(d) if d[r, c] < r_max]
+    ua, ub = {r for r, _ in pairs}, {c for _, c in pairs}
+    out = [x for i, x in enumerate(a) if i not in ua] + [x for j, x in enumerate(b) if j not in ub]
+    return out + [combine(a[r], b[c]) for r, c in sorted(pairs)], len(pairs)
+
+
+class RigDetector:
+    """阶段 C3：云台上两台 GDetector，朝向偏 RIG_OFFS，各用自己的前一帧；检测转到云台系后跨相机去重。
+    接口同 GDetector（observe / to_map / __call__），盘的检测与柱子检测都相对云台朝向。last_merge：这一步合并了几个盘（只记录）。"""
+
+    def __init__(self, *args):
+        self.cams = [GDetector(*args) for _ in RIG_OFFS]
+        self.last_merge = 0
+
+    def observe(self, a_cam, heading, positions, pillars):
+        discs, pils = [], []
+        for cam, off in zip(self.cams, RIG_OFFS):
+            d, pl = cam.observe(a_cam, heading + off, positions, pillars)
+            c, s = math.cos(off), math.sin(off)
+            discs.append([_rot(x, c, s) for x in d])
+            pils.append([(_rot(cen, c, s), float(rad), int(n)) for cen, rad, n in pl])
+        md, self.last_merge = merge_cross(discs[0], discs[1], MERGE_DISC, lambda x: x,
+                                          lambda x, y: (0.5 * (x[0] + y[0]), 0.5 * (x[1] + y[1])))
+
+        def comb_p(x, y):
+            w = x[2] + y[2]
+            return (((x[0][0] * x[2] + y[0][0] * y[2]) / w, (x[0][1] * x[2] + y[0][1] * y[2]) / w), (x[1] * x[2] + y[1] * y[2]) / w, w)
+        mp, _ = merge_cross(pils[0], pils[1], MERGE_PIL, lambda x: x[0], comb_p)
+        return md, mp
+
+    to_map = staticmethod(GDetector.to_map)
+
+    def __call__(self, a_cam, a_map, heading, positions, pillars):
+        return self.to_map(self.observe(a_cam, heading, positions, pillars)[0], a_map, heading)
+===== h_ep =====
+def record(tracker, rec, t, ep, a_true, a_est, cf_models):
+    truth, vtrue = ep.steps[t].positions, ep.steps[t].velocities
+    truth_map = truth - a_true + a_est
+    ks = [k for k in tracker.confirmed() if tracker.t - 1 - tracker.last[k] < t11c2.ACTIVE]
+    mu, vmu = (tracker.P.mean(0), tracker.V.mean(0)) if tracker.P.shape[1] else (np.zeros((0, 2)), np.zeros((0, 2)))
+    prev_near = {}
+    for j, q in enumerate(truth):
+        if np.linalg.norm(q - a_true) > t11c2.COVER_R:
+            continue
+        rec["near"] += 1
+        if ks:
+            d = np.linalg.norm(mu[ks] - truth_map[j], axis=-1)
+            i = int(np.argmin(d))
+            if d[i] <= t11c2.COVER_D:
+                ve = float(np.linalg.norm(vmu[ks[i]] - vtrue[j]))
+                rec["trk"].append((tracker.t - 1 - tracker.born[ks[i]], ve)); prev_near[j] = ve
+    v["near_n"] = int(sum(r[1]["near"] for r in res))                 # 阶段 C3 第 2 条：3 米内真盘步数
+    v["trk_aged_n"] = int(sum(1 for x in trk if x[0] >= 3))           # 其中被已确认、年龄 ≥ 3 步的跟踪覆盖着的
+    v["h_ep"] = [[int(r[1]["near"]), int(sum(1 for x in r[1]["trk"] if x[0] >= 3))] for r in res]   # 同上，逐回合（C3R 区间，只报告）
+===== regions =====
+ARMS = ("struct180m", "struct90m", "vism", "vis_shiftm")
+REGION = {"struct180m": (math.pi / 2, 7.0), "struct90m": (math.pi / 4, 7.0),
+          "vism": (math.pi / 4, 5.0), "vis_shiftm": (math.pi / 4, 5.0)}
+===== world view =====
+FOV = math.radians(180)
+VIEW_RANGE = 7.0
+AGENT_STEP = 0.15
+AGENT_TURN = 0.3
+SIGMA = 0.05
+P_MISS = 0.05
+def in_view(agent: tuple[float, float, float], q: np.ndarray, pillars: Sequence[Pillar]) -> bool:
+    x, y, head = agent
+    d = q - np.array([x, y])
+    ang = abs((math.atan2(d[1], d[0]) - head + math.pi) % (2 * math.pi) - math.pi)
+    return bool(math.hypot(d[0], d[1]) <= VIEW_RANGE and ang <= FOV / 2 and not line_blocked(np.array([x, y]), q, pillars))
+===== camera fov =====
+相机：
+- 高 0.5，针孔模型（每列按真实方向投射，按光轴距离做透视）；
+- 默认 f=None 时按水平 90° FOV 计算：f = (width / 2) / tan(45°)；
+- 针对 Depth Anything V2 帧渲染：DA2_W=518, DA2_H=392, DA2_F=196.0。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Sequence
+
+import numpy as np
+
+ARENA = 10.0
+WALL_H, PILLAR_H, DISK_H = 1.2, 2.0, 0.6
+DISK_R = 0.3
+CAM_H = 0.5
+FOV = math.radians(90)
+===== detect90 / detect =====
+def detect90(agent, heading, positions, pillars, rng):
+    z = []
+    for q in positions:
+        d = q - agent
+        rel = (math.atan2(d[1], d[0]) - heading + math.pi) % (2 * math.pi) - math.pi
+        if (abs(rel) <= math.pi / 4 and W.in_view((float(agent[0]), float(agent[1]), heading), q, pillars)
+                and rng.random() > W.P_MISS):
+            z.append(q + rng.normal(0, W.SIGMA, 2))
+    return np.array(z).reshape(-1, 2)
+def detect(agent, heading, positions, pillars, rng):
+    z = []
+    for q in positions:
+        if W.in_view((float(agent[0]), float(agent[1]), heading), q, pillars) and rng.random() > W.P_MISS:
+            z.append(q + rng.normal(0, W.SIGMA, 2))
+    return np.array(z).reshape(-1, 2)
+===== freeze artifacts literals =====
+MAIN = "full_gc_bc_at30_lk180_w15_c180_vpn"               # 去掉结构化柱子观测的那条臂；判定见 judge_c3.py
+SEEDS = (0, 1, 2)
+CKPT = ("t11c1b/ckpt/detb-s{s}", "t11c1b-c1/ckpt/detb-s{s}", "t11g-c1/ckpt/detg-s{s}", "t11e1b/ckpt/detv-s{s}",
+        "a3-pillar/ckpt/detp-s{s}", "t11g-b/ckpt/detg-s{s}")
+RESULTS = ("T5/t11c1c/results.json", "T5/t11e1b/results.json", "T5/t11g-c1/results.json", "T5/t11c1b-c1/results.json",
+           "T5/t11c1b-c1-confirm/results.json", "T5/a3b/results.json", "T10/t11d2/results.json")
+EXTRA = ("C3R/judge_c3.py", "C3R/run_c3r.sh")
+code_manifest = B.code_manifest
+check = B.check                                           # 逐项核对 FREEZE.json 里记下的预登记稿、代码、文件与 MLX 版本
+
+
+def artifacts() -> dict:
+    keys = [f"T5/{c.format(s=s)}.safetensors" for s in SEEDS for c in CKPT] + list(RESULTS) + list(EXTRA)
+    miss = [k for k in keys if not (B.DC / k).is_file()]
+    if miss:
+        raise RuntimeError("清单里的文件不在：" + "、".join(miss))
+    return {k: B._sha(B.DC / k) for k in keys}
+
+
+def write(prereg: Path, out: Path, budget: dict, reviews: list) -> dict:
+    import mlx.core as mx
+    if "cap_total_sec" not in budget:
+        raise RuntimeError("预算要写 cap_total_sec")
+    if out.exists():
+===== code_manifest =====
+def code_manifest() -> dict:
+    for d in (DC / "T10", DC / "T5"):
+        if str(d) not in sys.path:
+            sys.path.insert(0, str(d))
+    importlib.import_module("t11e2")
+    for m in LAZY:
+        importlib.import_module(m)
+    files = set()
+    for mod in list(sys.modules.values()):
+        f = getattr(mod, "__file__", None)
+        if not f:
+            continue
+        p = Path(f).resolve()
+        if p.suffix == ".py" and (str(p).startswith(str(ROOT / "src")) or str(p).startswith(str(DC))):
+            files.add(p)
+    rows = {str(p.relative_to(ROOT)): _sha(p) for p in sorted(files)}
+    combined = hashlib.sha256("".join(f"{k}:{v}\n" for k, v in rows.items()).encode()).hexdigest()
+    return {"files": rows, "combined_sha256": combined}
+===== n=6 diffs markers =====
+reports/V9-DIRECTION-CHECK/T5/t11g3.py:69:        true_idx = [j for j in range(vis.shape[1]) if vis[k, j] >= t11c1.MIN_VIS and dist[j] <= 7]
+reports/V9-DIRECTION-CHECK/T5/t11c1b_diag.py:140:        true_idx = [j for j in range(vis.shape[1]) if vis[k, j] >= t11c1.MIN_VIS and dist[j] <= 7]
+reports/V9-DIRECTION-CHECK/T5/t11c1b_diag.py:171:        seen = [j for j in range(vis.shape[1]) if vis[k, j] > 0]
+reports/V9-DIRECTION-CHECK/T10/t11c2b.py:148:            ok = [j for j in range(vs.shape[1]) if vs[k, j] >= t11c1.MIN_VIS and dist[j] <= 7.5]
+reports/V9-DIRECTION-CHECK/T5/t11c1b.py:83:    jobs = [(ns, i, stride, offset, tuple(kinds)) + ((n_disks,) if n_disks != 6 else ()) for i in range(n)]
+reports/V9-DIRECTION-CHECK/T5/t11g.py:90:    jobs = [(ns, i, stride, offset, tuple(kinds)) + ((n_disks,) if n_disks != 6 else ()) for i in range(n)]
+reports/V9-DIRECTION-CHECK/T5/t11g.py:210:        ok = [j for j in range(vis.shape[1]) if vis[k, j] >= t11c1.MIN_VIS and dist[j] <= 7.5]
+reports/V9-DIRECTION-CHECK/T5/t11g.py:245:        true_idx = [j for j in range(vis.shape[1]) if vis[k, j] >= t11c1.MIN_VIS and dist[j] <= 7]
