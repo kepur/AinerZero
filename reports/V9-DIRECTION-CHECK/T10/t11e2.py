@@ -9,8 +9,9 @@
 T11f 定位上限臂（只在 T11d-2 的回合上做诊断）：full_p50（配对上的视觉检测误差减半）、full_pstruct（配对上的换成真值 + 0.05）、
 full_detstruct（整个换成结构化检测），见 BOARD.md 的 T11f 细化。
 T11g-2（--gdir，带 _g 的臂）：检测换成盘心回归（T5/t11g），连通块仍由原检测器给出，σ(r) 在校准集上按 T11c-2b 的做法重拟合。
-阶段 C1-e（--bdir t11c1b-c1，只在 C1 的回合上）：连通块网络换成续训的 T11c-1b-c1，--gcdir 要是它的确认 t11c1b-c1-confirm；
+阶段 C1-e（--bdir t11c1b-c1，只在 C1 的回合和 c1-fix6 上）：连通块网络换成续训的 T11c-1b-c1，--gcdir 要是它的确认 t11c1b-c1-confirm；
   回归网络、速度读出仍按 T11c-1b 的结构建（权重照各自目录），σ(r) 照原做法用新连通块网络在校准集上重拟合。
+  c1-fix6 上换新检测链时要配 --gdir t11g-c1；开跑时的 T11d-2 复现仍用原连通块网络（只核对抄写的循环）。
 开跑时先在 T11d-2 的前 20 个回合上用本文件抄写的 full 循环复现 T11d-2（种子 0），不一致就停。
 判据见 reports/V9-DIRECTION-CHECK/BOARD.md 的 T11e-2 细化。
 
@@ -1754,8 +1755,10 @@ def main() -> int:
             raise RuntimeError(f"c1-fix6 只跑 {B2_MAIN} 和修法臂")
         if args.subset or args.feat or args.trace_arms or args.diagnostic_allow_unpassed_readout:
             raise RuntimeError("c1-fix6 不允许 --subset、--feat、--trace-arms、诊断开关")
-        if (args.gdir, args.gcdir, args.vdir, args.v4dir, args.pdir) != ("t11g-b", "t11g3", "t11e1b", None, None):
-            raise RuntimeError("c1-fix6 用阶段 B 重做的读出：--gdir t11g-b、--gcdir t11g3、--vdir t11e1b")
+        if (args.gdir, args.gcdir, args.vdir, args.v4dir, args.pdir, args.bdir) not in (
+                ("t11g-b", "t11g3", "t11e1b", None, None, None), ("t11g-c1", "t11c1b-c1-confirm", "t11e1b", None, None, "t11c1b-c1")):
+            raise RuntimeError("c1-fix6 用阶段 B 重做的读出：--gdir t11g-b、--gcdir t11g3、--vdir t11e1b；"
+                               "C1-e 第 2c 步换成新检测链时 --gdir t11g-c1、--gcdir t11c1b-c1-confirm、--bdir t11c1b-c1（BOARD「阶段 C1-e 第 2c 步」）")
         if (args.samples, args.steps, args.n_train_self, args.n_cal) != (20000, 1500, 400, t5.N_EVAL):
             raise RuntimeError(f"c1-fix6 的训练与校准规模同阶段 B 重做：--samples 20000 --steps 1500 --n-train-self 400 --n-cal {t5.N_EVAL}")
     if args.episodes_from == "b-final":                    # 登记段：先核对冻结，再生成 final 回合
@@ -1818,8 +1821,9 @@ def main() -> int:
         raise RuntimeError(f"{args.gcdir} 没有判为成立，按细化不跑 T11g-3 回路")
     if has_gc and any(r["gdir"] != args.gdir for r in gc_runs["runs"]):
         raise RuntimeError(f"{args.gcdir} 用的定位网络不是 {args.gdir}")
-    if args.bdir is not None and not (c1 and has_gc and all(r.get("bdir") == args.bdir for r in gc_runs["runs"])):
-        raise RuntimeError(f"--bdir 只在阶段 C1 的 _gc 臂上用，且 {args.gcdir} 确认的要是 {args.bdir}")
+    if args.bdir is not None and not ((c1 or args.episodes_from == "c1-fix6") and has_gc
+                                      and all(r.get("bdir") == args.bdir for r in gc_runs["runs"])):
+        raise RuntimeError(f"--bdir 只在阶段 C1（含 c1-fix6）的 _gc 臂上用，且 {args.gcdir} 确认的要是 {args.bdir}")
     if args.bdir is None and has_gc and any(r.get("bdir") not in (None, "t11c1b") for r in gc_runs["runs"]):
         raise RuntimeError(f"{args.gcdir} 确认的连通块网络不是 T11c-1b，要给 --bdir")
     has_vp = any("_vp" in a or "_kf" in a for a in arms)        # _kf（A3-f）也用视觉柱子
@@ -1870,6 +1874,7 @@ def main() -> int:
         ck = HERE.parent / "T5" / "t11c1b" / "ckpt" / f"detb-s{seed}.safetensors"
         vck = HERE.parent / "T5" / args.vdir / "ckpt" / f"detv-s{seed}.safetensors"
         pnet = t11c1b.make_net(seed); pnet.load_weights(str(ck))
+        pnet0 = pnet                                     # T11d-2 复现只核对抄写的循环，用原连通块网络
         bsha = None
         if args.bdir is not None:                        # 阶段 C1-e：连通块网络换成续训的（只换 pnet；回归、速度读出照旧按 ck 建）
             bck = HERE.parent / "T5" / args.bdir / "ckpt" / f"detb-s{seed}.safetensors"
@@ -1949,7 +1954,8 @@ def main() -> int:
             t10.SAFE = SAFE_MAIN
             try:
                 old = [t11d2.setup_episode(i) for i in range(REPRO_N)]
-                got = [run_full("full", ep, s, g, m_self, pnet, None, np.random.default_rng([0, i, 13]), calib, (sc, ss), None, None)[0]
+                sig0 = (sc, ss) if pnet0 is pnet else t11c2b.fit_sigma(pnet0, calib, (fr, ag, ps, vs))[:2]
+                got = [run_full("full", ep, s, g, m_self, pnet0, None, np.random.default_rng([0, i, 13]), calib, sig0, None, None)[0]
                        for i, (ep, s, g) in enumerate(old)]
             finally:
                 t10.SAFE = safe0
