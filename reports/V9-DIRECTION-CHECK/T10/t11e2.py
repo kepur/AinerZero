@@ -14,6 +14,7 @@ T11g-2（--gdir，带 _g 的臂）：检测换成盘心回归（T5/t11g），连
   c1-fix6 上换新检测链时要配 --gdir t11g-c1；开跑时的 T11d-2 复现仍用原连通块网络（只核对抄写的循环）。
 阶段 C3（--episodes-from c3-explore，带 _c180 的臂）：云台上两台与现在相同的 90° 相机，朝云台方向偏 ±45°，合起来 180°；
   检测器不重训，跨相机去重；视觉柱子（_vpn）可与被挡检测（_bc）同用。struct180m_lk{L}_w{w} 是 180° 结构化参照。
+  登记段（--episodes-from c3-final，预登记 C3R/PREREG.md）：七个臂齐、300 个回合、种子 0,1,2，只能带 --freeze 跑。
 开跑时先在 T11d-2 的前 20 个回合上用本文件抄写的 full 循环复现 T11d-2（种子 0），不一致就停。
 判据见 reports/V9-DIRECTION-CHECK/BOARD.md 的 T11e-2 细化。
 
@@ -115,6 +116,8 @@ C1_MODES = ("c1-explore", "c1-diag", "c1-fix")
 # 每台用自己的前一帧，检测转到云台系后跨相机去重（盘 < MERGE_DISC 取平均，柱子 < MERGE_PIL 按 patch 数加权）。
 # 世界与训练、校准同阶段 B 重做（6 个盘），盘的检测链是 C1-e 的新链，柱子网络是 A3（a3b），按它自己登记的起点建。
 C3_EXPLORE_NS, C3_SEED0 = "dirchk-c3-explore", 20261139
+C3_FINAL_NS, C3_FINAL_SEED0 = "dirchk-c3-final", 20261140      # 登记段（C3R/PREREG.md）
+C3_MODES = ("c3-explore", "c3-final")
 C3_ARMS = ("oracle", "struct90m_lk180_w15", "struct180m_lk180_w15", B2_MAIN, B2_MAIN + "_c180", B2_MAIN + "_vpn", B2_MAIN + "_c180_vpn")
 C3_READOUT = ("t11g-c1", "t11c1b-c1-confirm", "t11e1b", None, "a3b", "t11c1b-c1")   # gdir、gcdir、vdir、v4dir、pdir、bdir
 RIG_OFFS = (math.pi / 4, -math.pi / 4)
@@ -1617,6 +1620,7 @@ def summarize(res, sec):
     v["by_age"] = {k: {"median": med(g), "frac": len(g) / len(trk)} for k, g in groups.items()}
     v["near_n"] = int(sum(r[1]["near"] for r in res))                 # 阶段 C3 第 2 条：3 米内真盘步数
     v["trk_aged_n"] = int(sum(1 for x in trk if x[0] >= 3))           # 其中被已确认、年龄 ≥ 3 步的跟踪覆盖着的
+    v["h_ep"] = [[int(r[1]["near"]), int(sum(1 for x in r[1]["trk"] if x[0] >= 3))] for r in res]   # 同上，逐回合（C3R 区间，只报告）
     sm = np.array([x for r in res for x in r[1].get("seam", [])], float).reshape(-1, 3)
     if len(sm):                                                       # 阶段 C3：接缝（只记录）
         m3 = sm[:, 1] <= 3.0
@@ -1773,9 +1777,9 @@ def main() -> int:
     ap.add_argument("--pdir", default=None, help="视觉柱子检测的目录（T5 下，放大计划 A3），带 _vp 的臂用")
     ap.add_argument("--gcdir", default="t11g3", help="投票聚类解码的离线确认目录（T5 下，T11g-3），带 _gc 的臂要它判为成立")
     ap.add_argument("--bdir", default=None, help="阶段 C1-e：连通块网络的目录（T5 下）；缺省是 T11c-1b")
-    ap.add_argument("--freeze", type=Path, default=None, help="阶段 B final：冻结记录，核对不一致就不跑")
+    ap.add_argument("--freeze", type=Path, default=None, help="登记段（b-final、b2-final、c3-final）：冻结记录，核对不一致就不跑")
     ap.add_argument("--episodes-from", choices=("t11e", "t11d2", "t11g3", "a3", "a3c", "b-dev", "b-final", "r1", "r2", "r3", "r4", "r5",
-                                                     "b2-dev", "b2-final", "c1-explore", "c1-diag", "c1-fix", "c1-fix6", "c3-explore"), default="t11e",
+                                                     "b2-dev", "b2-final", "c1-explore", "c1-diag", "c1-fix", "c1-fix6", "c3-explore", "c3-final"), default="t11e",
                     help="t11e：新回合 dirchk-t11e-eval（T11e-2）；t11d2：T11d-2 的回合（只作诊断）")
     ap.add_argument("--subset", type=Path, default=None,
                     help="修复 R5：只跑这些回合，JSON {种子: [回合号]}；每回合的随机数仍按原回合号取，结局可与整段逐回合比")
@@ -1828,7 +1832,8 @@ def main() -> int:
              "c1-diag": lambda i: setup_episode(i, c1_ns(C1_DIAG_NS, args.n_disks), C1_DIAG_SEED0, args.n_disks),
              "c1-fix": lambda i: setup_episode(i, c1_ns(C1_FIX_NS, args.n_disks), C1_FIX_SEED0, args.n_disks),
              "c1-fix6": lambda i: setup_episode(i, c1_ns(C1_FIX_NS, 6), C1_FIX_SEED0, 6),
-             "c3-explore": lambda i: setup_episode(i, C3_EXPLORE_NS, C3_SEED0, 6)}[args.episodes_from]
+             "c3-explore": lambda i: setup_episode(i, C3_EXPLORE_NS, C3_SEED0, 6),
+             "c3-final": lambda i: setup_episode(i, C3_FINAL_NS, C3_FINAL_SEED0, 6)}[args.episodes_from]
     for a in arms:                                         # C1-d 第 2 步：修法记号先解析一遍，写错就在生成回合之前停
         fx_opts(a)
     if any(is_fx_arm(a) for a in arms) and args.episodes_from not in ("c1-diag", "c1-fix", "c1-fix6"):
@@ -1871,18 +1876,32 @@ def main() -> int:
                                "C1-e 第 2c 步换成新检测链时 --gdir t11g-c1、--gcdir t11c1b-c1-confirm、--bdir t11c1b-c1（BOARD「阶段 C1-e 第 2c 步」）")
         if (args.samples, args.steps, args.n_train_self, args.n_cal) != (20000, 1500, 400, t5.N_EVAL):
             raise RuntimeError(f"c1-fix6 的训练与校准规模同阶段 B 重做：--samples 20000 --steps 1500 --n-train-self 400 --n-cal {t5.N_EVAL}")
-    if any("_c180" in a or a.startswith("struct180m") for a in arms) and args.episodes_from != "c3-explore":
-        raise RuntimeError("两台相机与 180° 结构化参照只在 c3-explore 上跑（BOARD「阶段 C3 细化」）")
-    if args.episodes_from == "c3-explore":                 # 阶段 C3：守卫在生成回合之前
+    if any("_c180" in a or a.startswith("struct180m") for a in arms) and args.episodes_from not in C3_MODES:
+        raise RuntimeError("两台相机与 180° 结构化参照只在 c3-explore、c3-final 上跑（BOARD「阶段 C3 细化」）")
+    if args.episodes_from in C3_MODES:                     # 阶段 C3：守卫在生成回合之前
         if len(set(arms)) != len(arms) or set(arms) - set(C3_ARMS):
-            raise RuntimeError("c3-explore 只跑板上写的臂：" + ",".join(C3_ARMS))
+            raise RuntimeError(f"{args.episodes_from} 只跑板上写的臂：" + ",".join(C3_ARMS))
         if args.subset or args.feat or args.trace_arms or args.stream or args.diagnostic_allow_unpassed_readout or args.skip_repro:
-            raise RuntimeError("c3-explore 不允许 --subset、--feat、--trace-arms、--stream、诊断开关、--skip-repro")
+            raise RuntimeError(f"{args.episodes_from} 不允许 --subset、--feat、--trace-arms、--stream、诊断开关、--skip-repro")
         if (args.gdir, args.gcdir, args.vdir, args.v4dir, args.pdir, args.bdir) != C3_READOUT:
-            raise RuntimeError("c3-explore 的读出固定为 --gdir t11g-c1 --gcdir t11c1b-c1-confirm --vdir t11e1b --pdir a3b --bdir t11c1b-c1"
+            raise RuntimeError(f"{args.episodes_from} 的读出固定为 --gdir t11g-c1 --gcdir t11c1b-c1-confirm --vdir t11e1b --pdir a3b --bdir t11c1b-c1"
                                "（BOARD「阶段 C3 细化」）")
-        if (args.samples, args.steps, args.n_train_self, args.n_cal) != (20000, 1500, 400, t5.N_EVAL):
-            raise RuntimeError(f"c3-explore 的训练与校准规模同阶段 B 重做：--samples 20000 --steps 1500 --n-train-self 400 --n-cal {t5.N_EVAL}")
+        if (args.samples, args.steps, args.n_train_self, args.n_cal, args.n_disks) != (20000, 1500, 400, t5.N_EVAL, 6):
+            raise RuntimeError(f"{args.episodes_from} 的训练与校准规模同阶段 B 重做：--samples 20000 --steps 1500 --n-train-self 400 "
+                               f"--n-cal {t5.N_EVAL}，6 个盘")
+        if args.episodes_from == "c3-final":               # 登记段（C3R/PREREG.md）：先核对冻结，再生成 final 回合
+            if args.audit:
+                raise RuntimeError("c3-final 不允许 --audit")
+            if set(arms) != set(C3_ARMS) or args.episodes != 300 or args.seeds != "0,1,2":
+                raise RuntimeError("c3-final 要齐七个登记的臂、300 个回合、种子 0,1,2")
+            if args.freeze is None:
+                raise RuntimeError("c3-final 只能带 --freeze 跑")
+            sys.path.insert(0, str(HERE.parent / "C3R"))
+            import c3_freeze
+            bad = c3_freeze.check(args.freeze if args.freeze.is_absolute() else t10.ROOT / args.freeze)
+            if bad:
+                raise RuntimeError("冻结不一致：" + "；".join(bad))
+            log("[冻结] 一致")
     if args.episodes_from == "b-final":                    # 登记段：先核对冻结，再生成 final 回合
         if args.freeze is None:
             raise RuntimeError("b-final 只能带 --freeze 跑")
@@ -1943,9 +1962,9 @@ def main() -> int:
         raise RuntimeError(f"{args.gcdir} 没有判为成立，按细化不跑 T11g-3 回路")
     if has_gc and any(r["gdir"] != args.gdir for r in gc_runs["runs"]):
         raise RuntimeError(f"{args.gcdir} 用的定位网络不是 {args.gdir}")
-    if args.bdir is not None and not ((c1 or args.episodes_from in ("c1-fix6", "c3-explore")) and has_gc
+    if args.bdir is not None and not ((c1 or args.episodes_from in ("c1-fix6",) + C3_MODES) and has_gc
                                       and all(r.get("bdir") == args.bdir for r in gc_runs["runs"])):
-        raise RuntimeError(f"--bdir 只在阶段 C1（含 c1-fix6）与 c3-explore 的 _gc 臂上用，且 {args.gcdir} 确认的要是 {args.bdir}")
+        raise RuntimeError(f"--bdir 只在阶段 C1（含 c1-fix6）与 C3 的 _gc 臂上用，且 {args.gcdir} 确认的要是 {args.bdir}")
     if args.bdir is None and has_gc and any(r.get("bdir") not in (None, "t11c1b") for r in gc_runs["runs"]):
         raise RuntimeError(f"{args.gcdir} 确认的连通块网络不是 T11c-1b，要给 --bdir")
     has_vp = any("_vp" in a or "_kf" in a for a in arms)        # _kf（A3-f）也用视觉柱子
@@ -1962,7 +1981,8 @@ def main() -> int:
     ns = {"t11e": EVAL_NS, "t11d2": t11d2.EVAL_NS, "t11g3": T11G3_NS, "a3": A3_NS, "a3c": A3C_NS, "b-dev": B_DEV_NS,
           "b-final": B_FINAL_NS, "r1": R1_NS, "r2": R2_NS, "r3": R3_NS, "r4": R4_NS, "r5": R5_NS,
           "b2-dev": B2_DEV_NS, "b2-final": B2_FINAL_NS, "c1-explore": c1_ns(C1_EXPLORE_NS, args.n_disks),
-          "c1-diag": c1_ns(C1_DIAG_NS, args.n_disks), "c1-fix": c1_ns(C1_FIX_NS, args.n_disks), "c1-fix6": c1_ns(C1_FIX_NS, 6), "c3-explore": C3_EXPLORE_NS}[args.episodes_from]
+          "c1-diag": c1_ns(C1_DIAG_NS, args.n_disks), "c1-fix": c1_ns(C1_FIX_NS, args.n_disks), "c1-fix6": c1_ns(C1_FIX_NS, 6), "c3-explore": C3_EXPLORE_NS,
+          "c3-final": C3_FINAL_NS}[args.episodes_from]
     log(f"[data] {ns} {len(episodes)} 个回合{'（诊断，不算 T11e-2）' if args.episodes_from == 't11d2' else ''}，"
         f"校准集 {len(ag)} 个样本；{time.time() - t0:.0f}s")
     t11d2_ref = {r["seed"]: r for r in json.loads((HERE / "t11d2" / "results.json").read_text())["runs"]}
@@ -2038,7 +2058,7 @@ def main() -> int:
                 pck = HERE.parent / "T5" / prow.get("ckpt_dir", args.pdir) / "ckpt" / f"detp-s{seed}.safetensors"
                 if hashlib.sha256(pck.read_bytes()).hexdigest() != prow["pnet_sha256"]:
                     raise RuntimeError(f"detp-s{seed} 与 {args.pdir} 登记的哈希不一致")
-                if args.episodes_from == "c3-explore":     # 阶段 C3：柱子网络与盘的检测链分开，按它自己登记的起点建（权重全部来自 pck）
+                if args.episodes_from in C3_MODES:         # 阶段 C3：柱子网络与盘的检测链分开，按它自己登记的起点建（权重全部来自 pck）
                     pgck = HERE.parent / "T5" / prow["gdir"] / "ckpt" / f"detg-s{seed}.safetensors"
                     if hashlib.sha256(pgck.read_bytes()).hexdigest() != prow["gnet_sha256"]:
                         raise RuntimeError(f"{args.pdir} 的起点 {prow['gdir']} detg-s{seed} 与登记的哈希不一致")
